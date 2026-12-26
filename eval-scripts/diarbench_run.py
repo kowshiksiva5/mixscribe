@@ -56,9 +56,9 @@ def memory_samples() -> list[dict]:
             + [item for items in held.values() for item in sorted(items, key=lambda i: -i["seconds"])[:MEMORY_EACH]])
 
 
-def run_one(item: dict, out: Path, code: Path) -> dict:
+def run_one(item: dict, out: Path, code: Path, wav: Path | None = None, flags: tuple[str, ...] = ()) -> dict:
     """One mixscribe run of a sample into `out`; writes and returns its stats."""
-    wav = DATA / "audio" / f"{item['sample_id']}.wav"
+    wav = wav or DATA / "audio" / f"{item['sample_id']}.wav"
     if not wav.exists():
         sys.exit(f"missing {wav}: run diarbench.py export first")
     out.mkdir(parents=True, exist_ok=True)
@@ -68,7 +68,7 @@ def run_one(item: dict, out: Path, code: Path) -> dict:
         # run from the code's own folder: mixscribe starts its second engines as `python -m mixscribe.engines`, and
         # Python looks in the current folder first, so from the repo they would load the repo's copy (as the
         # baseline's first sample did, 18 Dec; its Whisper code was unchanged)
-        done = subprocess.Popen(["/usr/bin/time", "-l", sys.executable, "-c", launch, str(wav), "--out", str(out)],
+        done = subprocess.Popen(["/usr/bin/time", "-l", sys.executable, "-c", launch, str(wav), "--out", str(out), *flags],
                                 stdout=log, stderr=subprocess.STDOUT, cwd=code, env={**os.environ, "PYTHONPATH": str(code)})
         with Peak(done.pid) as tree:
             done.wait()
@@ -137,7 +137,7 @@ def score(name: str, which: str) -> dict:
                     unit[tier][key] += counts[key]
         if not units:
             continue
-        total = {tier: {key: sum(u[tier][key] for u in units.values()) for key in ("word_edits", "words", "letter_edits", "letters")} for tier in ("strict", "roman")}
+        total = {tier: {key: sum(u[tier][key] for u in units.values()) for key in ("word_edits", "words", "letter_edits", "letters")} for tier in ("strict", "either", "roman")}
         out["languages"][language] = {
             "recordings": len(units), "missing": missing,
             **{tier: {"wer": round(100 * t["word_edits"] / t["words"], 2), "cer": round(100 * t["letter_edits"] / t["letters"], 2)} for tier, t in total.items()},

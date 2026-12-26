@@ -4,12 +4,14 @@ import collections
 import difflib
 import json
 import re
+import time
 from pathlib import Path
 
 import numpy as np
+from rapidfuzz.distance import Levenshtein
 
 from .audio import SR
-from .text import english_for, loop_share, norm, script_of, script_runs, skeleton
+from .text import english_for, likelier_english, loop_share, norm, script_of, script_runs, skeleton
 
 WINDOW = 180.0  # long context keeps the model on the mixed-script task; 30-60 s windows of noisy talk drift into translation
 LEAD = 25.0  # seconds of already-transcribed audio replayed in front of a window, with their text forced as the start of the answer
@@ -29,13 +31,14 @@ CLOCK_SHARE = 0.3  # the second engine sets the clock only when its anchors numb
 KNOWN_SHARE = 0.3  # ... or when it lines up with this share of an untimed engine's words: it hears the recording well
 NEAR_CLOCK = 4.0  # seconds from where the second engine's words put it that another decode may place an untimed word
 NEAR_SWITCH, SHORT_BLOCK = 6.0, 4.0  # seconds; 3 to 15 and 2 to 6 gave the same errors on the mixed read test
+DOUBT = 0.6  # a block less confirmed than this after one full decode gets a second, even where an engine routed it to itself
 SETTLED = 0.8  # share of a block's words a second decode must confirm before the block needs no more work
 MAX_DECODES = 6  # decodes a stretch gets before it is left marked as not settled
 # Full decodes: (audio variant, first-window length). Different audio and different cuts, so every word is decoded in
 # different surroundings. The first two always run; the others only when repairs would cover most of the recording anyway.
 PASS_PLANS = [("raw", 180.0), ("hp", 90.0), ("hp", 150.0), ("raw", 60.0)]
 NOISY_PASS_PLANS = [("raw", 180.0), ("hp", 90.0), ("dn", 150.0), ("raw", 60.0)]  # dn: audio.NOISY_DB, denoise.py
-REPAIR_CONTEXT = [45.0, 90.0, 20.0, 60.0]  # seconds of settled talk decoded again in front of an unsettled stretch
+REPAIR_CONTEXT = [45.0, 90.0, 20.0, 60.0, 30.0]  # seconds of settled talk decoded again in front of an unsettled stretch
 MIN_REPAIR = 120.0  # a repair decode is at least this long: short windows of noisy talk drift into a gist
 MOSTLY = 0.7  # repairs adding up to this share of the recording are done as one more full decode instead
 
@@ -138,6 +141,7 @@ def run_pass(engine, audio: np.ndarray, prompt: str, first: float, activity: np.
     seeded = len(words), len(spans)
     own = not primers
     primers = list(primers)
+    told = time.time()
 
     def attempt(kind, b):
         if kind == "carry":
@@ -197,6 +201,9 @@ def run_pass(engine, audio: np.ndarray, prompt: str, first: float, activity: np.
         words += new
         spans.append([t, reach])
         t = reach
+        if time.time() - told > 20 and end - t > 1.0:
+            log(f"  {(t - start) / (end - start):.0%} read")
+            told = time.time()
     result = {"words": words[seeded[0]:], "spans": spans[seeded[1]:]}
     if cache:
         cache.write_text(json.dumps(result, ensure_ascii=False))
@@ -383,17 +390,19 @@ def _one_apart(a: str, b: str) -> bool:
 
 
 def latin_english(passes: dict[str, dict], band: float = 30.0) -> dict[str, dict]:
-    """An untimed engine (Bodhan) writes English words in Indic script ('कल्चरल' for 'cultural'). Where a decode on
-    the shared timeline has an English word in the same place, its Latin spelling is written instead: the same
-    consonant skeleton lined up in order, or one letter apart between two words that did line up. Romanised Hindi or
+    """An untimed engine (Bodhan) writes English words in Indic script ('कल्चरल' for 'cultural'). Where another reading
+    on the shared timeline has an English word in the same place, its Latin spelling is written instead: the same
+    consonant skeleton lined up in order, or one letter apart between two words that did line up. SraVaani and Bodhan's
+    second reading spell too: without the main engine's decodes they took the mixed test file from 20.3% to 18.0% wrong
+    words (noisy copy 25.3% to 23.6%), and the Hindi tuning calls from 31.5% to 30.7% (25 Dec 2026). Romanised Hindi or
     Telugu in a decode ('hain', 'andi') is not taken for English (text.english_for). Words of a model that writes
     English in Latin letters itself ('own_latin', Bodhan Flex) are left as written: respelling them cost Telugu 1.5
     points of strict CER on DiarBench tuning (screening log T2-21). Give it retimed decodes."""
-    voters = [n for n, p in passes.items() if p["words"] and not p.get("witness")]
     out = dict(passes)
     for name, p in passes.items():
-        if not p.get("untimed") or not p["words"]:
+        if not p.get("untimed") or not p.get("writes") or not p["words"]:
             continue
+        voters = [n for n, other in passes.items() if n != name and other["words"]]
         words = [dict(w) for w in p["words"]]
         keys = [skeleton(w["text"]) for w in words]
         at = np.maximum.accumulate(np.array([w["start"] for w in words], dtype=float))
@@ -414,6 +423,59 @@ def latin_english(passes: dict[str, dict], band: float = 30.0) -> dict[str, dict
                     if y is not None:
                         words[x]["text"], done[x], free = theirs[y]["text"], True, y + 1
         out[name] = {**p, "words": words}
+    return out
+
+
+_VOICED = str.maketrans("dbgvjy", "tpkfsi")
+
+
+def _sounds_near(a: str, b: str) -> bool:
+    """Two words, in any scripts, that may be one word heard twice: at least half of their consonants agree, voiced and
+    unvoiced alike ('दैट' and 'that')."""
+    a, b = (re.sub(r"(.)\1+", r"\1", skeleton(word).translate(_VOICED)) for word in (a, b))
+    return bool(a and b) and Levenshtein.distance(a, b) <= max(len(a), len(b)) / 2
+
+
+def _beside(words: list[dict], reading: list[dict]) -> list[tuple[int, int]]:
+    """Index pairs of the words of two readings of the same talk: those with the same skeleton, and between them those
+    that stand in the same place and sound alike."""
+    keys = [[skeleton(w["text"]) for w in ws] for ws in (words, reading)]
+    at = [np.maximum.accumulate(np.array([w["start"] for w in ws], dtype=float)) for ws in (words, reading)]
+    fixed = align(*keys, *at, band=30.0)
+    pairs = list(fixed)
+    for (x0, y0), (x1, y1) in zip([(-1, -1), *fixed], [*fixed, (len(words), len(reading))]):
+        mine, theirs = range(x0 + 1, x1), range(y0 + 1, y1)
+        if len(mine) == len(theirs) <= 4:
+            pairs += [(x, y) for x, y in zip(mine, theirs) if _sounds_near(words[x]["text"], reading[y]["text"])]
+        elif max(len(mine), len(theirs)) <= 12:
+            free = y0 + 1
+            for x in mine:
+                y = next((y for y in range(free, y1) if _sounds_near(words[x]["text"], reading[y]["text"])), None)
+                if y is not None:
+                    pairs.append((x, y))
+                    free = y + 1
+    return sorted(pairs)
+
+
+def spelled(words: list[dict], spelling: list[dict]) -> list[dict]:
+    """The finished words with English in English letters: `spelling` is Bodhan Core's reading with our own training, which
+    writes "that" where the released Core writes "दैट". It hears worse than the released one, so nothing but the
+    spelling is taken from it, and only for a word that it mostly writes in Latin letters in this recording and that is
+    likelier English than Hindi; the word keeps what it 'was'. DiarBench tuning, 14 Hindi calls: words wrong 32.50% -> 30.26% with one script counted
+    right, 29.36% -> 28.71% with either (27 Dec 2026)."""
+    order = sorted(range(len(words)), key=lambda i: words[i]["start"])  # the voices of an overlap stand one after the other
+    out, english = [dict(w) for w in words], re.compile("[a-z]+( [a-z]+)*")
+    pairs = [(order[x], norm(spelling[y]["text"]), spelling[y]["text"]) for x, y in _beside([words[i] for i in order], spelling)] if words and spelling else []
+    seen = collections.defaultdict(collections.Counter)
+    for i, theirs, _ in pairs:
+        seen[norm(words[i]["text"])]["latin" if english.fullmatch(theirs) else script_of(theirs)] += 1
+    for i, theirs, written in pairs:
+        mine = norm(words[i]["text"])
+        ways = seen[mine]
+        if script_of(mine) == "hi" and english.fullmatch(theirs) and ways["latin"] > ways["hi"] and likelier_english(theirs, mine):
+            out[i] |= {"text": written, "was": out[i]["text"]}
+            if norm(out[i].get("other", "")) == norm(written):  # the other reading had it in English letters already
+                del out[i]["other"]
     return out
 
 
@@ -596,13 +658,13 @@ def _filled(words: list[dict], passes: dict[str, dict], activity: np.ndarray | N
     """The vote takes one decode per block, and that decode may have skipped a sentence the others have. Such a hole is
     written from one other reading, its words marked as nobody's but its own: in the script of the talk around it, the
     timed writer first, then the reading the others share most with. A reading that loops fills nothing, and neither does
-    an engine that only votes. Tuning calls, 23 Dec 2026: Telugu strict CER 36.12 -> 35.50, Hindi 34.44 -> 34.36.
+    an engine that only votes, unless it is Bodhan's 'second' reading. Tuning calls, 23 Dec 2026: Telugu strict CER 36.12 -> 35.50, Hindi 34.44 -> 34.36.
     Known limit: at a join of two decodes the same talk, heard differently by both, can stand twice."""
     for a, b in holes(words, activity, stride)[::-1]:
         at = next((i for i, w in enumerate(words) if w["start"] >= b), len(words))
         near = collections.Counter(c for w in words[max(0, at - NEXT_WORDS):at + NEXT_WORDS] if (c := script_of(w["text"])) not in ("latin", "other"))
         said = {name: [w for w in p["words"] if a <= w["start"] < b and speech_seconds(activity, stride, max(w["start"] - 1, 0.0), w["end"] + 1) > 0]
-                for name, p in passes.items() if p.get("writes") or not p.get("witness")}  # a word far from any talk was made up
+                for name, p in passes.items() if p.get("writes") or p.get("second") or not p.get("witness")}  # a word far from any talk was made up
         said = {name: _unsaid(ws, words[max(0, at - 25):at + 25]) for name, ws in said.items()}
         said = {name: ws for name, ws in said.items() if HOLE_WORDS <= len(ws) <= MAX_WORDS_PER_SECOND * (b - a) and not _loops(ws)}
         keys = {name: [skeleton(w["text"]) for w in ws] for name, ws in said.items()}
@@ -766,6 +828,20 @@ def unsettled(rows: list[dict]) -> list[tuple[float, float]]:
                 todo[-1][1] = row["end"]
             else:
                 todo.append([row["start"], row["end"]])
+    return [(a, b) for a, b in todo]
+
+
+def doubtful(words: list[dict], rows: list[dict], activity: np.ndarray | None, stride: float) -> list[tuple[float, float]]:
+    """What one full decode and the helper engines leave worth a second decode: what is `unsettled`, talk nobody wrote,
+    and blocks where most words stand alone. A clean recording gets its second decode only there (tuning calls, 25 Dec
+    2026: a quarter to a third of the audio, no more wrong words than a second decode of everything)."""
+    alone = [(row["start"], row["end"]) for row in rows if row["speech"] >= 3 and row["confirmed"] < DOUBT]
+    todo = []
+    for a, b in sorted([*unsettled(rows), *holes(words, activity, stride), *alone]):
+        if todo and a <= todo[-1][1]:
+            todo[-1][1] = max(todo[-1][1], b)
+        else:
+            todo.append([a, b])
     return [(a, b) for a, b in todo]
 
 

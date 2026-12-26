@@ -14,18 +14,29 @@ Commit ids here and in the experiment log are from the private working copy this
    the Indian ones and English changes the plan.
 4. **Helpers, each in a process of its own that ends before the main model loads** (so memory never holds both):
    - SraVaani 1.5 (ARTPARK-IISc) writes Telugu with word times.
-   - Bodhan Indic-Transcribe (Bodhan AI) writes Hindi (Core) and Telugu (Flex). It has no word times and takes them from
+   - Bodhan Indic-Transcribe (Bodhan AI) writes Hindi (Core) and Telugu (Flex); the model that does not write a window reads it
+     too and votes. It has no word times and takes them from
      the other engines. It is left out of talk that is only English, which it would write in Indian letters. It writes one
      language per window: with both Hindi and Telugu it runs after SraVaani and its windows end where the talk changes
      between them. Its own language check overrules SraVaani's where it is at least 98% sure.
    - BEATs, trained on AudioSet's strong labels (PretrainedSED), finds sounds that are not words. Of what it reports, about
      one in five is wrong, and quiet sounds such as a sniff or a gasp are mostly missed. A laugh or a cough is given to the
      speaker whose voice is heard in it, else to nobody.
-5. **Two full decodes** by NVIDIA Nemotron-3.5-Transcribe 30B (official NVFP4 weights, run with mlx-audio), on the
-   raw and a high-passed copy of the audio, with different chunk lengths. When Bodhan does not write every Indian
+   - **Two people at once.** Every engine writes one voice at a time and drops the other. Where the speaker model hears two or
+     more for 0.4 seconds or longer, MossFormer2 SS 16K splits the sound into two voices, and SraVaani and Bodhan read each.
+     Each voice goes to the speaker whose activity its loudness follows; when that is not clear, the stretch is left as it was.
+     What both engines heard replaces the text there, if both voices say something and it is no less than what stood there: one
+     voice after the other, the one that was talking first. Hindi and Telugu only, as Bodhan writes no other language.
+   - **English in English letters.** Where our own trained file is in place ([below](#our-own-training)), Bodhan Core reads the Hindi windows a
+     second time with it, and English words of the finished text take their spelling from that reading.
+   When SraVaani and Bodhan are done, their vote is written as a **draft** (`transcript.html` and `transcript.md`, marked as a
+   draft). `--quick` stops there: no 30B model, so far less memory and time.
+5. **One full decode** by NVIDIA Nemotron-3.5-Transcribe 30B (official NVFP4 weights, run with mlx-audio); in a noisy room a
+   second one, on a high-passed copy of the audio with another chunk length. The model's own small draft head proposes four words
+   ahead and the model checks them in one step, which is faster and keeps the big model's choice of word. When Bodhan does not write every Indian
    language of the recording, or could not run, a Whisper that fits the language is run as one more voter.
 6. **Vote**: per ~30-second block (and from one change of language to the next) the decode that agrees most with the others
-   is kept; a word nobody else has is replaced when two others agree on another, or shown as `⟨word | other⟩` when only one
+   is kept; a word nobody else has is replaced when two others agree on another, or kept with the other reading beside it when only one
    does; words the kept decode dropped come back when two others have them. Where someone talks for two seconds or more and
    the kept decode has no word, another reading is written, marked as a guess. Telugu and Hindi are written by the
    Indian-language engines wherever they hear them, also in a block that holds a sentence of each; elsewhere those engines
@@ -34,13 +45,15 @@ Commit ids here and in the experiment log are from the private working copy this
 7. **Clock**: Nemotron stamps some words seconds late. When a second engine fits the recording, the timeline is moved
    onto its word times (words stamped inside their true clip: 63-86% before, 91-93% now, on the test files). Bodhan's
    words are placed last, by the word times of the second engine.
-8. **Scale**: stretches that are still unsettled (few confirmed words, or two decodes that differ and no third) get
+8. **Scale**: after one full decode, every stretch in doubt is read again: fewer than 60% of its words confirmed, or talk
+   without words. After that, stretches that are still unsettled (few confirmed words, or two decodes that differ and no third) get
    more decodes, with different context and audio, up to 6 per stretch. If most of the recording is unsettled, a
    third full decode runs instead.
 9. **Feelings**: an emotion model judges the voice of each finished turn, not its words. A turn is marked only when one
-   feeling is likely enough. These are guesses: on real calls only "happy" could be tested (it marked 64% of the turns with a
+   feeling is likely enough. These are guesses: on real talk only "happy" could be tested (it marked 64% of the turns with a
    laugh and 8% of the others); the other feelings were tested on acted clips only.
-10. **Out**: `transcript.md` (⟨word⟩ = heard by one decode only; "Check these by ear" lists what never settled, with
+10. **Out**: `transcript.html` (one page with the recording inside: a line per speaker over time, tap a word to hear it, up to
+   ten places to check first; it opens on a phone without anything else), `transcript.md` (*word* = heard by one decode only; "Check these by ear" lists what never settled, with
    what the second engine heard there; "Not in this transcript" names any step that could not run), `transcript.json` (words, blocks, sounds, feelings, receipt), `transcript.srt`, and `work/`
    (every decode cached: a re-run decodes nothing again; `work/run.json` ties the cache to the recording and settings).
 
@@ -51,7 +64,7 @@ current build is judged against. The current build's numbers follow it.
 
 Test file: 120 read clips from CS-FLEURS (Hindi-English and Telugu-English code-switched speech), joined into one
 25-minute recording, plus a noisy copy and a noisy copy 35 dB down. Scorer: `eval-scripts/truth.py`. Read speech is
-easier than a phone call; use these to compare versions, not as a promise for a conversation.
+easier than a conversation; use these to compare versions, not as a promise for a conversation.
 
 | Test file | Version | Word error (Hindi-Eng / Telugu-Eng / all) | Letter error (all) | Words inside their clip |
 |---|---|---|---|---|
@@ -72,34 +85,46 @@ Words the tool marks as confirmed are right 72-77% of the time, unmarked words 6
 Engines alone on the clean file: Nemotron's best single decode 36.3% word error, the Hindi-tuned Whisper 41.1%
 (12.5% on the Hindi-English half, 84.9% on Telugu), Whisper large-v3 in Telugu 63.7%, in English 83.7%.
 
-**Current build against the 16 Dec version.** On real phone calls (DiarBench held-out set: 42 Telugu and 42 Hindi
-recordings, 139 samples; scorer `eval-scripts/strict.py`, where vowels and the script count):
+**Current build against the 16 Dec version.** On real conversation (DiarBench held-out set, online meetings, meetings in a
+room and YouTube: 42 Telugu and 42 Hindi recordings, 139 samples; scorer `eval-scripts/strict.py`, where vowels and the script count):
 
-| Held-out calls | Letter error, 16 Dec -> now | Word error, 16 Dec -> now |
+| Held-out talk | Letter error, 16 Dec -> now | Word error, 16 Dec -> now |
 |---|---|---|
-| Telugu | 77.6 -> 35.5 | 90.2 -> 48.2 |
-| Hindi | 44.7 -> 32.9 | 49.2 -> 33.9 |
+| Telugu | 77.5 -> 31.4 | 90.2 -> 46.5 |
+| Hindi | 36.0 -> 22.5 | 43.8 -> 28.1 |
+
+With an English word accepted in either script, as the benchmark's own paper scores it, the word error is 45.4 (Telugu) and
+25.3 (Hindi). **Correction, 25 Dec 2026:** the scorer used before that day counted an English word that the reference gives in
+both scripts, `नो (no)`, as two words, and marks such as `[laughter]` as missed words. The error rates published until then
+(48.2 and 33.9) were too high, Hindi most. The recordings and the transcripts scored are the same.
 
 Most of the Telugu gain is the script: the 16 Dec version wrote much Telugu talk in Latin letters. With both sides
-romanised the letter error still falls, 57.0 -> 30.6 (Telugu) and 34.7 -> 29.4 (Hindi). These calls are hard; a third
-to a half of the words are still wrong. Against the version just before this one (44 GB of memory), word error went
-54.7 -> 48.2 (Telugu, 95% interval of the change -7.7 to -5.4; 41 of 42 recordings better) and 34.2 -> 33.9 (Hindi, -0.7 to
--0.1). The pass rules were fixed before the runs. No setting was fitted to these calls, but versions were scored on them eight
-times, and one earlier guard was left out because it did worse there. Measured with the decodes of commit a73e7e3 and the vote
-of commit 531d2b0, the speaker marks and the SraVaani words kept from an earlier run.
+romanised the letter error still falls, 55.0 -> 26.8 (Telugu) and 24.3 -> 19.6 (Hindi). This talk is hard: between a quarter
+and a half of the words are still wrong. On the tuning recordings about a fifth of all words are said while someone else
+talks, and half of those are written by no engine at all.
+
+**What taking voices apart brings.** Counted by speaker (cpWER: right words under the wrong name are wrong; an English word in
+either script is right), against the version of 23 Dec on the same recordings: Hindi 29.7 -> 27.9 (95% interval of the change -2.8
+to -1.1; 26 of 42 recordings better, 6 worse), Telugu 50.0 -> 49.3 (-1.1 to -0.4; 28 better, 5 worse). Read as one stream of words,
+Hindi went 28.8 -> 28.1 and Telugu stayed the same (46.4, now 46.5).
+
+The pass rules were fixed before the runs. No setting was fitted to these calls, but versions were scored on them nine times, and one
+earlier guard was left out because it did worse there. Measured with saved decodes of the main engine (commit a73e7e3), two over
+each whole recording. This version decodes a second time only where the readings disagree; on the tuning calls that changed the word error by
+0.0 (Hindi) and 0.1 (Telugu) points, and it was not scored on the held-out calls by itself.
 
 **Recordings that hold both Hindi and Telugu.** The calls above hold one language each (with English). In a two-hour file made of
 13 such calls and the noisy test file, the Telugu calls had 43.7% word errors against 34.8% when each is transcribed alone: the
 votes had shut out the better Telugu engine. Now it is 35.4% there, and the Hindi calls 29.7%, the same as alone. These calls were
-used for tuning. Left over: near a change of language a few words can still come out in the other language's letters.
+used for tuning, and these four numbers are from the scorer of before 25 Dec, which reads high. Left over: near a change of language a few words can still come out in the other language's letters.
 
 On the two read-speech test files above (they were used for tuning, so this is a check and no proof; scorer
 `eval-scripts/regression.py`), word error Hindi-Eng / Telugu-Eng / all went 16.3 / 51.9 / 30.3 -> 13.2 / 24.1 /
 17.5 (clean) and 20.4 / 59.5 / 35.9 -> 18.6 / 29.0 / 22.7 (noisy), with 99.3% and 98.9% of the words inside their clip.
 
 **Known limit.** In a stretch of pure English talk inside a Hindi or Telugu recording, Bodhan can write the English
-in Indic letters (seen on one tuning call). A guard against it cost Hindi accuracy on the held-out calls, so it is
-not in. Bodhan is left out only when nearly the whole recording is English.
+in Indic letters. A guard against it cost Hindi accuracy on the held-out calls, so it is not in; our own training (next part) removes
+most of it in Hindi. Bodhan is left out only when nearly the whole recording is English.
 
 **Known limit.** A block where Bodhan repeats itself is given to the other engines, to keep a decode loop out of the
 transcript. A speaker who really repeats a phrase five times triggers it too (once on the held-out calls), and that
@@ -114,6 +139,37 @@ can stand twice; the second reading is marked as a guess.
 **Known limit.** Votes count within one run. Two spellings of one word ("CEO", "chief executive officer") do
 not merge, and `focus` decodes from an earlier run do not vote in a later one, so the transcript can print a
 minority reading. Before quoting a word the decodes split on, run `focus` on that passage.
+
+## Our own training
+
+Bodhan's licence allows fine-tuning, so on 26 and 27 Dec 2026 we trained small add-ons (LoRA, rank 32, attention and feed-forward
+layers, strength 0.2) for its two models. They learned from the tuning half of Indic DiarBench and from open talk (IndicVoices and
+Vaani, both CC BY 4.0). No held-out recording was in it: the two halves share no recording. **The files are not published.** mixscribe
+uses them when they lie in `~/.cache/mixscribe/tuned/` and works without them; the receipt in `transcript.json` names the ones used.
+
+| File | What it does |
+|---|---|
+| `hi-spelling.pt` | Core reads the Hindi windows once more. Only one thing is taken from that reading: English words in English letters ("that" where the released model writes "दैट"). |
+| `te.pt` | Flex reads Telugu with it in place of the released weights. |
+
+One look at the held-out calls, with the pass rule fixed before it; both sides use the same saved readings of all other engines (word
+error, 95% interval of the change with whole recordings redrawn):
+
+| Held-out talk | Released models | With our training | Change |
+|---|---|---|---|
+| Hindi, script counts | 28.2 | 25.8 | -4.5 to -1.1 |
+| Hindi, English in either script | 25.4 | 24.4 | -2.8 to -0.2 |
+| Hindi, by speaker | 27.7 | 26.9 | -2.3 to -0.2 |
+| Telugu, script counts | 46.5 | 44.5 | -3.0 to -1.3 |
+| Telugu, English in either script | 45.5 | 43.9 | -2.5 to -0.8 |
+| Telugu, by speaker | 48.5 | 46.9 | -2.5 to -0.9 |
+
+- One Hindi call with long English stretches carries a good part of the Hindi gain (44.7 -> 29.2); without it the first row reads 27.1 -> 25.6.
+- The price: a right Hindi word sometimes becomes an English one (मामा, "my"), 35 times in 838 respelled words on 14 tuning calls. The word
+  keeps what it was in `transcript.json` ("was").
+- What failed: the trained Hindi reader in the vote itself (it left words out), clips of a whole room as training material, and a third
+  Hindi model as one more voter. The log has the numbers.
+- Read speech, light mode, clean / noisy: 17.7 -> 14.8 / 23.8 -> 21.0. These clips were in no training.
 
 ## Other languages
 
@@ -136,14 +192,26 @@ huggingface.co/bodhan-ai/indic-transcribe-flex with the account your Hugging Fac
 `~/.cache/mixscribe-ext/bodhan-venv` (torch 2.11, transformers 4.57; under transformers 5 its output is garbage). If
 it cannot run, mixscribe says why and goes on without it.
 
-After that the models are read from the local Hugging Face cache and the network is not used; the first noisy
-recording still fetches the noise filter's code and weights once. `requirements.lock.txt` lists the exact package
+After that the models are read from the local Hugging Face cache and the network is not used. Two small models
+are fetched only when a recording needs them (0.2 GB each): the noise filter for a noisy one, the voice splitter for one in which people
+talk at once. Run the first of each with `HF_HUB_OFFLINE=0` in front too. `requirements.lock.txt` lists the exact package
 versions the numbers here were measured with. Install from it: with torch 2.16 SraVaani cannot run.
 
 Apple Silicon with 64 GB of memory: a run peaks at 26 to 28.5 GB, counting the engines that run as processes of their
 own (eighteen whole runs, 3 seconds to 2 hours 9 minutes, in six languages; the version before this one peaked at 44 GB).
 Time: about a third of the recording's length on recordings of 25 minutes or more (M4 Max; 40 minutes for the two-hour file),
 half a minute to two minutes for a short clip. When the run ends, or is stopped or killed, those processes end with it. Run one recording at a time.
+
+Light mode (`--quick`, 26 Dec 2026, the two 25-minute read-speech files, beside other work on the Mac):
+
+| | Clean | Noisy |
+|---|---|---|
+| Draft to read | 81 s | 112 s |
+| Whole run | 119 s | 148 s |
+| Memory at peak, every process counted | 10.8 GB | 12.0 GB |
+| Word error, light mode / full version of 23 Dec | 17.7 / 17.5 | 23.8 / 22.7 |
+
+These files were used for tuning. On talk in other languages than Hindi and Telugu light mode is not used: the full run takes over.
 
 ## Models and licences
 
@@ -158,6 +226,7 @@ half a minute to two minutes for a short clip. When the run ends, or is stopped 
 | [BEATs, PretrainedSED](https://github.com/fschmid56/PretrainedSED) | sounds that are not words | MIT |
 | [WavLM emotion, 3loi](https://huggingface.co/3loi/SER-Odyssey-Baseline-WavLM-Categorical) | how a speaker sounds | MIT |
 | [MossFormer2 SE 48K](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX) | noise filter | Apache 2.0 |
+| [MossFormer2 SS 16K](https://huggingface.co/starkdmi/MossFormer2_SS_2SPK_16K_MLX) | takes two voices apart | Apache 2.0 |
 
 Check each card before any use beyond running it on your own machine.
 
@@ -175,8 +244,9 @@ No audio is in this repository.
 ## Files
 
 - `mixscribe/`: `cli.py` (the command and the auto-scaling loop), `pipeline.py` (decoding plans, retiming, the vote),
-  `engines.py`, `bodhan.py` (Bodhan in its own environment), `child.py` (child engines end with the run), `audio.py`, `denoise.py` (MossFormer2 copy for noisy rooms), `speakers.py`, `sounds.py`
-  (sounds that are not words), `feelings.py` (how a speaker sounds), `text.py`, `selfcheck.py`.
+  `engines.py`, `bodhan.py` (Bodhan in its own environment), `child.py` (child engines end with the run), `audio.py`, `denoise.py` (MossFormer2 copy for noisy rooms), `voices.py` (two people at once), `speakers.py`, `sounds.py`
+  (sounds that are not words), `feelings.py` (how a speaker sounds), `text.py`,
+  `page.py` and `page.html` (the page), `selfcheck.py`.
 - `eval-data/`: the test clips and their reference texts. `eval-scripts/`: the scorers and experiments
   (`truth.py`, `rebuild.py` to recombine cached decodes, `build_long.py` to rebuild the test files).
 - `eval-data/screen/LOG.md`: the experiment log, with everything that was tried and dropped.

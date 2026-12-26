@@ -1,9 +1,9 @@
 """Rebuild a finished run's transcript from its cached decodes, with the installed package or an older copy of it
 (--old <folder that holds a mixscribe package>), and with all decodes of the run or a chosen few. No model.
-Usage: rebuild.py <out folder> <save.json> [--old <folder>] [--decodes a,b,c] [--near seconds] [--writes te,hi|none] [--sravaani words.json] [--route-share x] [--bodhan words.json] [--bodhan-writes te,hi]
+Usage: rebuild.py <out folder> <save.json> [--old <folder>] [--decodes a,b,c] [--near seconds] [--writes te,hi|none] [--sravaani words.json] [--route-share x] [--bodhan words.json] [--bodhan-writes te,hi] [--second words.json]
 --sravaani: SraVaani's words from this file instead of the run's; --route-share: pipeline.ROUTE_SHARE;
 --bodhan: Bodhan's words (untimed writer of bodhan.BODHAN_WRITES, or of --bodhan-writes) added to the decodes;
-without it a run's own Bodhan pass is left out.
+without it a run's own Bodhan pass is left out. --second: Bodhan's second reading, when that file holds only the first.
 --writes: the scripts SraVaani writes (default engines.SRAVAANI_WRITES); none = it only votes."""
 import json, sys, time
 args = sys.argv[1:]
@@ -39,7 +39,7 @@ for name in names:
         writes = tuple(x for x in args[args.index('--writes') + 1].split(',') if x != 'none') if '--writes' in args else SRAVAANI_WRITES
         native = args[args.index('--sravaani') + 1] if '--sravaani' in args else work + '/sravaani.json'
         passes[name] = {'words': json.load(open(native)), 'spans': [[0.0, duration]], 'witness': True, 'writes': writes}
-    elif name == 'bodhan':
+    elif name.startswith('bodhan'):
         continue
     elif name.startswith(('second engine', 'whisper')):  # its name before and since 22 Dec 2026
         second = json.load(open(work + '/second_engine.json'))
@@ -53,6 +53,8 @@ if '--bodhan' in args:
     said = json.load(open(args[args.index('--bodhan') + 1]))
     passes['bodhan'] = {'words': said['words'] if isinstance(said, dict) else said, 'spans': [[0.0, duration]], 'witness': True,
                         'untimed': True, 'writes': tuple(args[args.index('--bodhan-writes') + 1].split(',')) if '--bodhan-writes' in args else BODHAN_WRITES}
+    if second := json.load(open(args[args.index('--second') + 1])) if '--second' in args else isinstance(said, dict) and said.get('second'):
+        passes['bodhan 2'] = {'words': second['words'] if isinstance(second, dict) else second, 'spans': [[0.0, duration]], 'witness': True, 'untimed': True, 'second': True}
 cuts = pipeline.block_cuts(duration, activity, stride)
 if 'bodhan' in passes and hasattr(pipeline, 'switch_borders'):  # not in the versions before 23 Dec 2026
     cuts = pipeline.switch_borders(cuts, passes['bodhan']['words'])

@@ -4,6 +4,8 @@ from pathlib import Path
 import numpy as np
 
 MODEL = "mlx-community/Nemotron-3-Diarization"
+WIDER = 0.1  # seconds added on both sides of a word: word times are not exact
+SURE = 0.3  # the loudest voice leads the next by this much: the word is surely theirs
 
 
 def diarize(wav: Path) -> dict:
@@ -26,19 +28,23 @@ def _duration_probe(wav: Path):
 
 
 def assign(words: list[dict], diar: dict) -> None:
-    """Add 'speaker' (index or None) and 'overlap' (True when a second voice is active) to each timed word, in place."""
-    probs, stride = diar["probs"], diar["stride"]
-    for w in words:
-        a = min(int(w["start"] / stride), len(probs) - 1)
-        b = max(a + 1, min(int(np.ceil(w["end"] / stride)), len(probs)))
+    """Add 'speaker' (index or None) and 'overlap' (True when a second voice is active) to each timed word, in place.
+    Of two voices equally loud the one already talking keeps the word."""
+    probs, stride, last, sure = diar["probs"], diar["stride"], None, set()
+    for n, w in enumerate(words):
+        a = min(max(int((w["start"] - WIDER) / stride), 0), len(probs) - 1)
+        b = max(a + 1, min(int(np.ceil((w["end"] + WIDER) / stride)), len(probs)))
         mean = probs[a:b].mean(0) if probs.shape[1] else np.zeros(0)
         if mean.size and mean.max() >= 0.3:
             order = np.argsort(mean)[::-1]
-            w["speaker"] = int(order[0])
-            w["overlap"] = bool(len(order) > 1 and mean[order[1]] >= 0.5)
+            last = w["speaker"] = last if last is not None and mean[last] == mean.max() else int(order[0])
+            second = mean[order[1]] if len(order) > 1 else 0.0
+            w["overlap"] = bool(second >= 0.5)
+            if mean.max() - second >= SURE:
+                sure.add(n)
         else:
             w["speaker"], w["overlap"] = None, False
-    _settle(words)
+    _settle(words, sure)
 
 
 def voice_at(diar: dict, start: float, end: float) -> int | None:
@@ -48,10 +54,11 @@ def voice_at(diar: dict, start: float, end: float) -> int | None:
     return int(mean.argmax()) if mean.size and mean.max() >= 0.3 else None
 
 
-def _settle(words: list[dict], reach: float = 2.0, island: int = 2) -> None:
+def _settle(words: list[dict], sure: set[int], reach: float = 2.0, island: int = 2) -> None:
     """Word times are good to a syllable or two, so labels flicker at turn edges. A word that fell in a silent frame
     takes the speaker of the nearest labelled word within `reach` seconds (the earlier one first); one or two words
-    labelled differently from the same speaker on both sides are given to that speaker."""
+    labelled differently from the same speaker on both sides are given to that speaker, unless the speaker model was `sure`:
+    a short reply ("haan") keeps its name."""
     for order in (words, words[::-1]):
         last = None
         for w in order:
@@ -67,8 +74,8 @@ def _settle(words: list[dict], reach: float = 2.0, island: int = 2) -> None:
             runs.append([i, i + 1])
     for (a0, _), (b0, b1), (c0, _) in zip(runs, runs[1:], runs[2:]):
         if b1 - b0 <= island and words[a0]["speaker"] == words[c0]["speaker"] is not None:
-            for w in words[b0:b1]:
-                w["speaker"] = words[a0]["speaker"]
+            for i in set(range(b0, b1)) - sure:
+                words[i]["speaker"] = words[a0]["speaker"]
 
 
 def turns(words: list[dict], max_gap: float = 1.5) -> list[dict]:

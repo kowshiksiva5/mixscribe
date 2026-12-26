@@ -1,5 +1,6 @@
 """Speech engines. Lead: NVIDIA Nemotron-3.5-Transcribe (MLX, official NVFP4 weights). Witnesses: a Whisper, tuned for Hindi
 where it fits, and SraVaani 1.5 (Indic scripts with English in Latin letters)."""
+import concurrent.futures
 import json
 import subprocess
 import sys
@@ -22,6 +23,7 @@ SRAVAANI_WRITES = ("te",)
 # hindi_047, hindi_076: pooled strict CER 53.7 at 0, 49.9 at 1, 47.9 at 2, 47.4 at 3; words kept 52% -> 64% at 2).
 SRAVAANI_BLANK_PENALTY = 2.0
 SRAVAANI_WINDOW = 15.0  # longer windows that hold both Hindi and Telugu came out in the wrong script (screening log #1)
+DRAFTS = 4  # words Nemotron's small draft head guesses ahead; the big model checks each, so the text stays its own
 NOT_SPEECH = {"", "nan"}  # the Hindi-tuned model writes the literal word "nan" where it hears only noise
 SCRIPTS = {"hindi": "Devanagari", "marathi": "Devanagari", "telugu": "Telugu script", "tamil": "Tamil script",
            "kannada": "Kannada script", "malayalam": "Malayalam script", "bengali": "Bengali script",
@@ -84,7 +86,6 @@ class Nemotron:
         from mlx_audio.stt import load
         mx.set_cache_limit(MAIN_CACHE_BYTES)
         self.model = load(model_id, strict=True)
-        self.model.llm.mtp = None  # 1.3 GB that only mlx-audio's speculative decoding reads; _decode does not use it
         mx.clear_cache()
 
     def transcribe(self, clip: np.ndarray, prompt: str, offset: float = 0.0, timestamps: bool = True,
@@ -112,9 +113,8 @@ class Nemotron:
     def _decode(self, clip, prompt, lead_text, budget, timestamps):
         """mlx-audio's own generate() with two additions: the answer starts with `lead_text`, and a loop ends the decode."""
         import mlx.core as mx
-        from mlx_audio.lm.generate import generate_step
-        from mlx_audio.lm.sample_utils import make_sampler
         from mlx_audio.stt.models.nemotron_transcribe.nemotron_transcribe import resolve_prompt
+        from mlx_audio.stt.models.nemotron_transcribe.speculative import speculative_generate_step
         from mlx_audio.stt.models.nemotron_transcribe.timestamps import align_words
         from mlx_audio.stt.utils import wired_limit
         m = self.model
@@ -128,8 +128,7 @@ class Nemotron:
                 tokens = mx.concatenate([tokens, ids])
                 embeddings = mx.concatenate([embeddings, m.llm.backbone.embeddings(ids[None])[0].astype(embeddings.dtype)])
             made, stopped = [], "length"
-            for token, _ in generate_step(tokens, m, input_embeddings=embeddings, max_tokens=budget,
-                                          sampler=make_sampler(0.0), prefill_step_size=512):
+            for token, _ in speculative_generate_step(tokens, m, input_embeddings=embeddings, max_tokens=budget, num_draft_tokens=DRAFTS):
                 if token in m.config.eos_token_id:
                     stopped = "end"
                     break
@@ -238,18 +237,19 @@ def _sravaani_decode(model, enc, frames: int, bias_at) -> tuple[list[int], list[
 
 
 def sravaani_words(audio: np.ndarray, languages: dict[str, str], window: float = SRAVAANI_WINDOW, lock: bool = True,
-                   blank_penalty: float = SRAVAANI_BLANK_PENALTY) -> list[dict]:
+                   blank_penalty: float = SRAVAANI_BLANK_PENALTY, cuts: list[tuple[int, int]] = ()) -> list[dict]:
     """SraVaani's timed words for the whole recording (`languages`: name -> script code of the Indic languages allowed),
-    in windows of at most SRAVAANI_WINDOW seconds cut at pauses. With several Indic languages allowed it may write one
+    in windows of at most SRAVAANI_WINDOW seconds cut at pauses, or in `cuts` (first sample, one past the last). With several Indic languages allowed it may write one
     in the other's letters, so each window is decoded once with all of them and again with each language run (text.
     script_runs of the first decode) locked to its own script. Both decodes share one encoder pass (89% of the time).
-    Runs on CPU (its fp16 export asks the Mac GPU for float64 and fails there) at about 0.05x real time (25 min in 77 s, 19 Dec)."""
+    Runs on CPU (its fp16 export asks the Mac GPU for float64 and fails there)."""
     import torch
     from huggingface_hub import snapshot_download
     from transformers import AutoModel
 
     from .text import script_runs
-    torch.set_num_threads(max(1, (torch.get_num_threads() or 2) // 2))  # leave room for the main engine
+    cores = torch.get_num_threads()  # the fast ones
+    torch.set_num_threads(1)
     model = AutoModel.from_pretrained(snapshot_download(SRAVAANI, revision=SRAVAANI_REVISION), trust_remote_code=True).to("cpu").eval()
     model._ensure_loaded()
     build_logit_bias = sys.modules[type(model).__module__].build_logit_bias
@@ -257,9 +257,10 @@ def sravaani_words(audio: np.ndarray, languages: dict[str, str], window: float =
     bias = {key: torch.tensor(build_logit_bias(sp, list(key), None, blank_penalty)[0], dtype=torch.float32)
             for key in [tuple(languages)] + [(name,) for name in languages]}
     name_of = {code: name for name, code in languages.items()}
-    words = []
-    with torch.no_grad():
-        for a, b in quiet_cuts(audio, window, window / 2):
+
+    def heard(cut):
+        a, b = cut
+        with torch.no_grad():
             x = torch.as_tensor(audio[a:b], dtype=torch.float32).reshape(1, -1)
             feats, length = model.extract_features(x, torch.tensor([x.shape[1]]))
             out = model.forward(input_features=feats, feature_lengths=length.long())
@@ -273,15 +274,17 @@ def sravaani_words(audio: np.ndarray, languages: dict[str, str], window: float =
                 def bias_at(t, runs=runs):
                     return next(b for at, b in reversed(runs) if t >= at)
                 said = model._make_timestamps(sp, *_sravaani_decode(model, enc, frames, bias_at), step, total)["word"]
-            words += [{"text": w["word"].strip(), "start": round(a / SR + w["start"], 2), "end": round(a / SR + w["end"], 2)}
-                      for w in said if w["word"].strip()]
-    return words
+            return [{"text": w["word"].strip(), "start": round(a / SR + w["start"], 2), "end": round(a / SR + w["end"], 2)}
+                    for w in said if w["word"].strip()]
+
+    with concurrent.futures.ThreadPoolExecutor(cores) as pool:  # a window per core: the same words in a tenth of the time of one window on all cores (25 Dec 2026)
+        return [word for words in pool.map(heard, cuts or quiet_cuts(audio, window, window / 2)) for word in words]
 
 
-def native_opinion(wav: Path, languages: dict[str, str]) -> list[dict]:
+def native_opinion(wav: Path, languages: dict[str, str], windows: list[tuple[float, float]] = ()) -> list[dict]:
     """SraVaani's words for `wav` from a process of its own, as with the Whispers. `languages`: name -> script code
-    of the Indic languages that may be spoken."""
-    done = subprocess.run([sys.executable, "-m", "mixscribe.engines", SRAVAANI, json.dumps(languages), str(wav)], capture_output=True, text=True)
+    of the Indic languages that may be spoken; `windows`: the seconds to read, else all of it in windows cut at pauses."""
+    done = subprocess.run([sys.executable, "-m", "mixscribe.engines", SRAVAANI, json.dumps(languages), str(wav), json.dumps(windows)], capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError(f"SraVaani stopped (exit {done.returncode}): {done.stderr.strip()[-600:]}")
     return json.loads(done.stdout.splitlines()[-1])
@@ -291,8 +294,9 @@ if __name__ == "__main__":  # python -m mixscribe.engines <model> <language> <wa
     from .audio import load
     from .child import stop_with_parent
     stop_with_parent()
-    if sys.argv[1] == SRAVAANI:  # python -m mixscribe.engines ARTPARK-IISc/SraVaani-1.5 <{name: script}> <wav>
-        print(json.dumps(sravaani_words(load(Path(sys.argv[3])), json.loads(sys.argv[2])), ensure_ascii=False))
+    if sys.argv[1] == SRAVAANI:  # python -m mixscribe.engines ARTPARK-IISc/SraVaani-1.5 <{name: script}> <wav> <[[start, end], ...]>
+        print(json.dumps(sravaani_words(load(Path(sys.argv[3])), json.loads(sys.argv[2]),
+                                        cuts=[(int(a * SR), int(b * SR)) for a, b in json.loads(sys.argv[4])]), ensure_ascii=False))
         sys.exit()
     import mlx.core as mx
     mx.set_cache_limit(WITNESS_CACHE_BYTES)

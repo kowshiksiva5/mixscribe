@@ -22,16 +22,16 @@ WEIGHTS_REVISION = "ccd0ded00e26f38e9f5b0ba21608aa6a0bcd6434"
 MIX_BACK = 0.3
 
 
-def code_dir() -> Path:
-    """The enhancer's code at its pinned revision, cloned on first use."""
-    if not (CODE_DIR / ".git").exists():
-        CODE_DIR.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "-q", CODE_REPO, str(CODE_DIR)], check=True)
-    head = subprocess.run(["git", "-C", str(CODE_DIR), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    if head != CODE_REVISION:
-        subprocess.run(["git", "-C", str(CODE_DIR), "fetch", "-q"], check=True)
-        subprocess.run(["git", "-C", str(CODE_DIR), "checkout", "-q", CODE_REVISION], check=True)
-    return CODE_DIR / "python"
+def code_dir(repo: str = CODE_REPO, revision: str = CODE_REVISION, folder: Path = CODE_DIR) -> Path:
+    """The Python code of one of these ports at its pinned revision, cloned on first use."""
+    if not (folder / ".git").exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", repo, str(folder)], check=True)
+    head = subprocess.run(["git", "-C", str(folder), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if head != revision:
+        subprocess.run(["git", "-C", str(folder), "fetch", "-q"], check=True)
+        subprocess.run(["git", "-C", str(folder), "checkout", "-q", revision], check=True)
+    return folder / "python"
 
 
 def enhance(src: Path, dst: Path) -> None:

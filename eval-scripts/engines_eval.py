@@ -40,7 +40,7 @@ def bodhan(audio: np.ndarray, languages: list[str], longest: float) -> list[dict
     """Bodhan as mixscribe runs it (mixscribe.bodhan): Core, and Flex on Telugu windows. Run this script with
     ~/.cache/mixscribe-ext/bodhan-venv/bin/python: under transformers 5.x its generation returns garbage."""
     from mixscribe.bodhan import transcribe
-    return transcribe(audio, [CODES[name] for name in languages], window=longest)
+    return transcribe(audio, [CODES[name] for name in languages], window=longest)["words"]
 
 
 @functools.cache

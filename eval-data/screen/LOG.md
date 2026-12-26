@@ -808,3 +808,162 @@ the noise filter made its decodes again and ended with nothing left out (207 wor
 Last runs: independent review of 531d2b0: approved. T1 noisy whole and fresh with b555af5: exit 0, 7.6 min, peak 26.1 GB, nothing left out, coverage
 1.0, strict WER Telugu 37.7, Hindi 27.3; 531d2b0 on its saved steps gives the same scores. By the command, code 531d2b0, from another
 folder: a 2-minute mixed call fresh in 60 s, 208 words (the human text has 193), nothing left out, coverage 1.0.
+
+## Faster and more accurate (25 Dec 2026)
+
+**The scorer was wrong until today** (strict.py): `नो (no)` with a space before the bracket was two words, `[laughter]` was a missed
+word. Every DiarBench rate above this line is too high, Hindi most. New tier "either": an English word counts in either script, as the
+benchmark's paper scores. All numbers below are from the right scorer, tuning calls (22 Hindi, 21 Telugu), strict WER / CER unless named.
+
+Where the errors are (either script): Hindi 27.0, Telugu 46.7 points. One voice alone, Hindi: 2.8 missing + 8.3 wrong. Words with half or more
+of their time under another voice are a fifth of all words; half of those no engine writes (about 10 points in both languages).
+
+All from saved decodes, only the vote done again:
+
+| Vote over | Hindi | Telugu | T1 clean | T1 noisy |
+|---|---|---|---|---|
+| both full decodes, SraVaani, one Bodhan reading (before) | 30.70 / 24.40 | 47.95 / 30.75 | 17.5 | 22.7 |
+| the same + the other Bodhan model's reading, all of them spell | 30.36 / 23.83 | 47.80 / 30.59 | 17.5 | 22.8 |
+| ... with one full decode | 30.39 / 23.90 | 48.23 / 31.11 | 17.5 | 23.2 |
+| ... with no Nemotron at all (what the draft shows) | 30.74 / 24.36 | 48.09 / 30.97 | 18.0 | 23.6 |
+| no Nemotron, before | 36.5 / 32.3 | 48.4 / 31.3 | 20.3 | 25.3 |
+| one full decode, the second only where in doubt; two in a noisy room (`doubtful`) | 30.37 / 23.87 | 47.92 / 30.73 | 17.5 | 22.8 |
+
+(T1: `regression.py` word error; its saved runs have no second Bodhan reading, so there only the new spelling rule shows.)
+The second decode is then made for 26% of the Telugu audio, 39% of the Hindi, 11% of T1 clean. DOUBT tried at 0.6 and 0.7: 0.7 decodes
+half as much again for 0.04 points.
+
+**Dropped: both voices from saved decodes.** Where two voices are heard, runs of words another reading has and the text has not were added
+as a block (runs of 4, 5, 7, 8 words; SraVaani, Bodhan, Nemotron; at the pause or at once). Never better, +0.0 to +0.7 points of WER, with
+Nemotron up to +7.6: most such runs are the same talk heard differently. Two voices need splitting before they are read.
+
+**SraVaani, one window per core** (one thread each) instead of one window on six threads: 5 minutes 39.5 s -> 3.1 s on a busy Mac, word for
+word the same; 25 minutes in 17.6 s with loading (80 s in the last timed run), 5.1 GB at most.
+
+
+**Two people at once, taken apart (`voices.py`).** MossFormer2 SS (223 MB, Apache-2.0) makes two voices of every stretch in which the speaker
+model hears two or more for 0.4 s; SraVaani and Bodhan's better model read both. Scored by speaker (cpWER, either script: the right word under the wrong
+name is wrong), because a one-stream score punishes the place of an overlapped sentence as much as its words. What was tried, tuning calls read by
+then (6 Hindi, 8 Telugu; before: 25.29 / 49.35 by speaker, 25.56 / 48.65 in one stream strict):
+
+| What is done with the two readings | Hindi by speaker / one stream | Telugu by speaker / one stream |
+|---|---|---|
+| words missing from the text are added beside that voice's own words, one engine is enough | worse on every heavy call | worse |
+| the same, both engines must have heard them | 24.53 / 25.99 | 49.23 / 48.91 |
+| the text inside the overlap is replaced, words of one engine count too | 22.26 / 25.68 | 48.28 / 49.80 |
+| the same, only words both engines heard (taken) | 22.69 / 25.37 | 48.14 / 48.79 |
+
+Then, on 7 Hindi and 10 Telugu calls: a stretch is left alone when a second pairing of voices and speakers fits nearly as well (CLEAR; margin 0.1, 0.2, 0.3, 0.5:
+Hindi 26.67, 26.92, 27.31, 28.06, Telugu 50.59, 50.27, 50.34, 50.41; without the rule 26.62 and 50.63; 0.2 taken). On 9 and 12: a word on the border
+that also stands outside is written once (SEAM 0.5 s: Hindi 25.34 -> 25.06, Telugu 46.19 -> 46.15; 1.0 s: 25.40, 46.22).
+The review then showed a word lost when the transcript has it just inside the border and the voice just outside, and a third person's words replaced
+by two voices that are not theirs. Both kept now (same 9 and 12 calls, by speaker / one stream): before 25.06 / 30.29 and 46.15 / 45.24; third person kept
+24.92 / 30.45 and 46.11 / 45.29; border word kept 25.03 / 30.36 and 46.10 / 45.21; both (taken) 24.92 / 30.50 and 46.06 / 45.25; every unheard word near a
+border kept 25.29 / 30.72 and 46.21 / 45.49.
+**All tuning calls, final rules** (the 38 of 43 in which two talk at once; the other 5 do not change). Words wrong by speaker, either script: Hindi (20)
+29.79 -> 26.91, Telugu (18) 51.39 -> 50.58; one stream strict 30.88 -> 30.43 and 48.27 -> 48.21. No call more than 2 words worse; the best: hindi_054 -325,
+hindi_059 -224, hindi_058 -205, hindi_062 -130, telugu_057 -65 words.
+
+**Real runs of `--quick`** (whole command, nice 20, beside four test phones): telugu_057, 5 min: 176 s at load 35, peak 11.9 GB, by speaker 60.0 (22 Dec full
+run) -> 54.1. hindi_062, 5 min, noisy: 90 s, peak 11.1 GB, 32.6 -> 25.5. Both are calls with many overlaps, picked for that.
+
+**Held-out, ninth use, 26 Dec 03:56, once, rule fixed 25 Dec 23:36: both languages pass.** P = 23 Dec version, A = new vote, B = A with voices split.
+| | strict P / A / B | either P / A / B | letters P / A / B | by speaker P / A / B |
+|---|---|---|---|---|
+| Hindi | 28.79 / 28.41 / 28.13 | 25.68 / 25.65 / 25.34 | 23.54 / 22.96 / 22.49 | 29.71 / 29.69 / 27.85 |
+| Telugu | 46.44 / 46.37 / 46.47 | 45.39 / 45.30 / 45.44 | 31.45 / 31.39 / 31.37 | 50.00 / 49.93 / 49.25 |
+
+A - P strict: Hindi -0.37 [-0.59, -0.21], Telugu -0.07 [-0.22, +0.02]. B - A by speaker: Hindi -1.84 [-2.79, -1.06], 24 better 3 worse of 42; Telugu -0.69
+[-1.08, -0.28], 25 better 7 worse. B - A strict: -0.28 [-0.63, +0.04], +0.11 [-0.04, +0.29]. Decodes: two whole ones (a73e7e3), not the shipped "second only in doubt".
+
+Without zero padding the splitter gives other sound in half of the stretches and the same score (telugu_057 59.85 -> 53.65, padded 53.54).
+
+Memory: the port held all 24 layers before computing one and took 3 GB for its last step; computed layer by layer, with that step written as an
+overlap-add, 8.1 GB became 1.6 to 2.5 GB with the same sound to 100 dB. TIGER-speech (3.4 MB) was not tried on calls: over 3 minutes on the CPU for 32 s of sound.
+
+**Light mode (`--quick`) on T1, 26 Dec** (25 min, whole command, nice 20): clean 119 s, draft after 81 s, peak 10.8 GB, word error 17.7 (full version 23 Dec 17.5);
+noisy 148 s, draft after 112 s, 12.0 GB, 23.8 (full 22.7).
+
+**Where the errors sit, 26 Dec** (tuning calls in which two talk at once, saved readings, words wrong by speaker, either script; "best pairing" gives each split voice to
+the person that costs the fewest words, so it is the most a better rule for whose voice it is can bring):
+| | no splitting | now | best pairing | one stream | overlaps left alone as not clear |
+|---|---|---|---|---|---|
+| Hindi (20) | 29.79 | 26.91 | 24.57 | 27.66 | 335 of 872 |
+| Telugu (18) | 51.39 | 50.58 | 49.56 | 46.99 | 311 of 823 |
+
+In points, said by one person alone: Hindi missing 3.2, wrong 7.1, extra 1.6; Telugu 9.3, 15.0, 2.0. Said while two talk: Hindi 9.4, 4.7, 1.8; Telugu 12.2, 7.7, 0.8.
+
+**Who said it, two rules changed, 26 Dec 04:52** (saved readings of the 38 tuning calls in which two talk at once; no model runs; words wrong by speaker, either script):
+| | Hindi (20) | Telugu (18) |
+|---|---|---|
+| before | 26.91 | 50.58 |
+| `speakers.assign`: one or two words between another person's words keep their name when the speaker model is sure (leads by 0.3), words 0.1 s wider, ties to the one already talking | 26.69 | 49.70 |
+| and `voices.whose`: while one person talks alone the louder split voice is theirs, plus how much the two talk at once (before: correlation of loudness and activity) | 25.42 | 49.36 |
+| and `voices.woven`: one voice alone may write the overlap when it adds words | 25.40 | 49.14 |
+
+Before the last row, against the start: Hindi 17 calls better, 1 worse (7 words); Telugu 12 better, 2 worse (2 words). Overlaps left alone as not clear: Hindi 335 -> 52, Telugu 311 -> 75.
+Tried, not taken: every short island kept (26.72 / 49.98), islands of 3 words (26.74 / 49.79), a best path with a cost for a new speaker (26.87 to 27.68 / 49.70 to 50.96),
+word times shifted by 0.1 and 0.2 s (worse), ties up to 0.05 to the one talking (27.05 / 49.74), names for words in silence (no change, 13 words of 52,059).
+CLEAR 0, 0.03, 0.06, 0.1, 0.15, 0.2: Hindi 25.33 to 25.44, Telugu 49.36 to 49.47. Not checked on held-out calls yet.
+What is written in an overlap, tried with the first two rules in (25.42 / 49.36): no minimum of words 25.43 / 49.39; at least 0.8 or 1.2 of what stood there 25.42 / 49.39, 25.64 / 49.51;
+one voice alone with no less than stood there 25.42 / 49.03 (not taken: a word of the quiet person can vanish); the same, only when it adds words 25.40 / 49.14 (taken);
+SraVaani's words without Bodhan's 27.84 / 49.65; SEAM 0.3 and 0.8 s 25.42 / 49.38, 25.59 / 49.38.
+
+**How much is still lost to names, 26 Dec 04:53:** the same 38 calls with the reference's own turns in place of the speaker model: Hindi 25.63, Telugu 49.84, no better than
+25.40 and 49.14. So the rest is words misheard or missed, not words under the wrong name; only one short call (hindi_042, a third person heard where there are two) loses much.
+The test with the speaker model on the split voices is dropped for that reason.
+
+## 26 Dec 2026, 05:12 to 05:30: who is best, what to copy (four research helpers; scoreboard and Voice of India paper read by me)
+
+- **Scoreboard voiceofindia.ai/stt, 05:22** (two-person talk, one speaker per clip, spelling-tolerant errors, lower is better). Hindi: Bodhan Core 2.40, Microsoft MAI-2.5 2.51,
+  Sarvam Saaras v3 2.82, Bodhan Flex 3.03, Google Gemini 3.5 3.80, ElevenLabs Scribe v2 4.60, OpenAI 5.41, SraVaani 5.85, Nemotron 30B 6.10. Telugu: Core 10.87, Flex 12.23, Saaras v3 12.66,
+  Amazon 13.02. Sarvam V4 is not listed. So Core and Flex, which mixscribe already uses, are the best on it; Sarvam is second or third among the labs.
+- **Several speakers at once** (Indic DiarBench, Sarvam's own test): Sarvam 31 Hindi, 51 Telugu; ours on our held-out half 27.9 and 49.3. Near each other, not the same recordings.
+- **What wins elsewhere:** more real talk from the same kind of place (DASHA 25.7 to 19.6 with 21 h; notes on NOTSOFAR 16.6 to 12.1 with real far-field sound added); keep a machine-made
+  label only when two different models agree (Zencastr, 12.44 to 7.42 with 15,252 h; most of the gain is in words the model used to leave out, short replies above all); full training beats a
+  small LoRA below 10 h (rank 128 nearly equal, rank 8 clearly worse); averaging several trained copies. Small language models as correctors: little or nothing.
+- **Open Telugu talk to learn from:** IndicVoices (about 80 h of conversation, CC BY 4.0) and Vaani transcribed (184 h, CC BY 4.0); both ask to accept terms, not done.
+- **Small readers downloaded:** Zencastr Hindi (2.6 GB, not run yet) and Hima-ASR 8-bit (0.54 GB; not new, it lost on 22 Dec, see T2-17, so it is dropped).
+- Bodhan Core and Flex changed on 24 Dec: code for word times only, the weights are the same; nothing to update.
+
+## Training Flex on Telugu calls (26 Dec 2026)
+All on the 21 tuning calls, three groups, each read by a copy that never heard it; words wrong %, repeats cleaned, spelling in either script. Colab T4; scripts in eval-scripts/train.
+| what it learned from | group 0 | group 1 | group 2 | all | verdict |
+|---|---|---|---|---|---|
+| released | 42.26 | 40.65 | 49.13 | 44.14 | |
+| our calls (2 h), 4 passes, rank 16, alpha 32, attention only, lr 2e-4 | 40.32 | 37.62 | 45.93 | 41.36 | better |
+| other people's talk only (28.6 h), 1 pass, lr 1e-4 | | | | 45.05 | worse (from 44.33, read on the T4) |
+- Read speech (T1 Telugu) with the three copies of the second row: clean 29.29 -> 27.37 / 27.98 / 27.47, with room noise 30.51 -> 28.08 / 27.58 / 27.98: no harm, a gain.
+- Clips that end in a repeat, group 0: released 1 of 134, after 1, 2, 3, 4 passes 3, 3, 7, 5. The papers name two causes that fit ours: strength (alpha) twice the rank, and only the attention layers trained (PAPERS.md).
+- Not in the pipeline yet: nobody has run the whole pipeline with a trained copy.
+
+## Open ASR Leaderboard, Hindi, public half (26 Dec 2026, 15:45, one look)
+- Released Bodhan Core, mixed mode (fixed before the look), no training of ours: **5.20 % of words wrong** (added 0.67, missed 1.16, swapped 3.37) over all 753 clips, 13,610 words. VoiceArena/MonsoonASR-Open-ASR-leaderboard-hi-IN rev a4b7375e, voi-oiwer 0.1.5; read in 72 s on a T4 (eval-scripts/train/bench.py).
+- Same half on the live board, read 15:46: kapture-v3 6.18, AssemblyAI 6.43, Meta 6.90, best open Trelis/tara 8.17, IndicConformer 8.47, Nemotron 3.5 Transcribe 9.29. Our counting is the board's own (score_oiwer in normalizer/eval_utils.py read line by line: same package, lower case, errors summed over all clips).
+- What this does not show: the board's ranking number is the mean with a hidden half, where the first eight models lose up to 0.9 more; we have no hidden score. Bodhan's card does not say whether this public half was in its training data. It is one reader, not our whole pipeline.
+
+## Training the two readers on Kaggle, and what became of it (26 and 27 Dec 2026)
+Words wrong %, spelling in either script, our own tuning calls only, each call read by a copy that never heard it. Group 0 chose the recipe, groups 1 and 2 judge it. Rule fixed before the result.
+| Recipe | Telugu, group 0 | Hindi, group 0 |
+|---|---|---|
+| released | 42.23 | 20.03 |
+| **gentle** (attention and feed-forward layers, rank 32, strength 0.2) | **37.88** (2 passes) | **17.04** (4 passes) |
+| gentle, our own calls only | 38.75 | 18.39 |
+| made-up mixtures added | 38.53 | 17.67 |
+| slow | 38.98 | 19.23 |
+
+- Groups 1 and 2, clips of one person: Telugu 44.87 -> 40.90, Hindi 25.58 -> 23.29.
+- **Hindi in the whole vote (14 calls): fails.** Either script 29.36 -> 29.78, by speaker 28.82 -> 29.68, own-language words 25.04 -> 27.39; strict 32.50 -> 30.16. Clips with one person in them taught it to leave out the others in a room.
+- **Its spelling only (`pipeline.spelled`): passes.** The released Core hears, the trained copy spells the English words: strict 32.50 -> 30.27, either 29.36 -> 28.71, by speaker 28.82 -> 28.28, own-language 25.04 -> 25.12 (limit +0.1),
+  letters strict 24.94 -> 22.78; about 720 words respelled. It was the fourth way tried on these calls, so the held-out look decides.
+- **Hindi spelling on the held-out calls (tenth look, 72 calls, 42 recordings, rule fixed before): passes.** Strict 28.17 -> 25.80 (95% interval of the change -4.54 to -1.14; 35 recordings better, 7 the same, none worse), either script 25.38 -> 24.38,
+  by speaker 27.72 -> 26.88, letters 22.52 -> 19.98. One call with long English stretches carries much of it (44.7 -> 29.2); without it strict 27.09 -> 25.58, either 24.40 -> 24.14, by speaker 27.02 -> 26.79.
+  Its price, on the tuning calls: of 838 respelled words 778 have that English word in the reference; 35 replace a Hindi word that was right (मामा -> my, जंगल -> jungle).
+- **Telugu in the whole vote (14 calls): passes.** Either 45.48 -> 44.18 (-2.32 to -0.50; 10 better, 3 worse), by speaker 47.44 -> 46.30, own-language 44.52 -> 43.24, strict 46.58 -> 45.10. The same on a graphics card: 45.47 -> 44.21.
+- **Whole-room clips in the training (round 3): worse than the released readers** in both languages (group 0, which chose the passes: Telugu 50.80 -> 51.17, Hindi 23.85 -> 24.49; groups 1 and 2: Telugu 45.27 -> 46.14, Hindi 25.25 -> 28.65). Out.
+- **Zencastr's Hindi model as one more voter: no gain** (either 28.71 -> 28.71 and 28.61; alone 34.69 against Core's 30.77). Out.
+- **Read speech with both trained files** (`--quick`, the 120 clips are in no training): clean 17.7 -> 14.8 (Hindi-English 13.4 -> 9.7, Telugu-English 24.2 -> 22.5), noisy 23.8 -> 21.0 (19.5 -> 15.9, 30.4 -> 28.7).
+  25 minutes of audio from nothing: 186 s beside other work on the Mac, 9.1 GB at the peak.
+- **Telugu on the held-out calls (tenth look, 67 calls, 42 recordings, rule fixed before): passes.** Either script 45.49 -> 43.92 (95% interval of the change -2.47 to -0.85; 30 recordings better, 12 worse), by speaker 48.55 -> 46.87 (-2.49 to -0.94),
+  strict 46.51 -> 44.47 (-2.96 to -1.29), letters 31.39 -> 31.01 (-1.12 to 0.23: no clear change). Spread over many calls: the best one gives 156 of the 983 words gained. 20 calls read on the Mac, 47 on Kaggle's processors; the same calls read
+  twice agree on 99.3 to 99.7% of the words. The held-out calls have now been looked at ten times.

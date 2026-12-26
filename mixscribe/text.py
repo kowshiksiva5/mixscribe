@@ -45,6 +45,17 @@ def english_for(latin: str, native: str) -> bool:
     return english >= COMMON_ENGLISH
 
 
+COMMON_HINDI = 5.0  # wordfreq Zipf: 'फिल्म' 5.8, 'या' 6.3; 'मोबाइल' 4.99, 'टू' 4.8
+
+
+def likelier_english(latin: str, hindi: str) -> bool:
+    """True when every word of `latin` is common English, unless `hindi` is a common Hindi word and commoner than it: 'to'
+    over 'टू', but 'या' over 'yeah'. For a writer that keeps Hindi out of Latin letters, so any length will do."""
+    from wordfreq import zipf_frequency
+    english, native = [zipf_frequency(word, "en") for word in norm(latin).split()], zipf_frequency(norm(hindi), "hi")
+    return bool(english) and min(english) >= 3.5 and not (native >= COMMON_HINDI and native > english[0])
+
+
 def script_of(word: str) -> str:
     """'latin', an Indic language code such as 'hi' or 'te', or 'other', by the first letter found."""
     for c in word:

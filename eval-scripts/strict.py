@@ -1,10 +1,13 @@
 """Strict scoring: vowels, spelling and script count. truth.py's consonant skeleton stays for lining words up with their
 clips (and as the legacy score); the error counts here compare the real words.
 
-Two tiers, both Unicode NFC, lower case, punctuation out (mixscribe.text.norm):
+Three tiers, all Unicode NFC, lower case, punctuation out (mixscribe.text.norm), tags such as [laughter] out:
 - strict: the words as written. Sarvam's normalized convention: English in Roman letters, figures as digits. A DiarBench
-  reference token such as "డిబేటబుల్(debatable)" becomes "debatable".
+  reference token such as "డిబేటబుల్(debatable)" or "नो (no)" becomes "debatable", "no".
+- either: a word the reference gives in two ways may be written in either, as the benchmark's own paper scores it.
 - roman: each word romanised (vowels kept), so the same sound written in another script still matches.
+Until 25 Dec 2026 a space before the bracket (18,000 Hindi words) left the word in the reference twice, and the tags counted
+as words: every error rate from before that day is too high, the Hindi ones most.
 Importable: clip_rate(refs, words), text_rate(ref_text, hyp_text), bootstrap(units, ...), bootstrap_p(units, ...)."""
 import re
 import sys
@@ -12,18 +15,32 @@ from pathlib import Path
 
 import numpy as np
 from rapidfuzz.distance import Levenshtein
+from scipy.optimize import linear_sum_assignment
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from truth import align  # noqa: E402
 from mixscribe.text import norm, romanise, skeleton  # noqa: E402
 
-PAREN = re.compile(r"(\S*?)\(([^()]*)\)")
+PAREN = re.compile(r"(\S*?)\s*\(([^()]*)\)")
+TAG = re.compile(r"\[[^\[\]]*\]|<[^<>]*>")
 
 
 def normalized(text: str) -> str:
     """DiarBench "native(english)" tokens to their English form, then NFC, lower case, punctuation out."""
-    return norm(PAREN.sub(lambda m: f" {m.group(2)} ", text))
+    return norm(PAREN.sub(lambda m: f" {m.group(2) if m.group(2).strip() else m.group(1)} ", TAG.sub(" ", text)))
+
+
+def written_twice(ref_text: str) -> dict[str, str]:
+    """The native spelling of each word the reference gives in two ways -> its English form. Spellings the reference also
+    uses for a word of its own are left out."""
+    pairs = {}
+    for native, english in PAREN.findall(TAG.sub(" ", ref_text)):
+        a, b = norm(native).split(), norm(english).split()
+        if len(a) == len(b):
+            pairs.update({x: y for x, y in zip(a, b) if x != y})
+    plain = set(norm(PAREN.sub(" ", TAG.sub(" ", ref_text))).split())
+    return {x: y for x, y in pairs.items() if x not in plain}
 
 
 def tokens(text: str, tier: str) -> list[str]:
@@ -37,14 +54,27 @@ def edits(ref: list[str], hyp: list[str]) -> tuple[int, int]:
 
 
 def text_rate(ref_text: str, hyp_text: str) -> dict:
-    """Whole-text WER and CER (%) for both tiers, plus the raw counts for pooling."""
-    out = {}
-    for tier in ("strict", "roman"):
+    """Whole-text WER and CER (%) for every tier, plus the raw counts for pooling."""
+    out, same = {}, written_twice(ref_text)
+    for tier in ("strict", "either", "roman"):
         r, h = tokens(ref_text, tier), tokens(hyp_text, tier)
+        if tier == "either":
+            h = [same.get(w, w) for w in h]
         we, ce = edits(r, h)
         out[tier] = {"wer": round(100 * we / max(len(r), 1), 1), "cer": round(100 * ce / max(len(" ".join(r)), 1), 1),
                      "word_edits": we, "words": len(r), "letter_edits": ce, "letters": len(" ".join(r))}
     return out
+
+
+def speaker_rate(ref: dict, hyp: dict, tier: str = "either") -> dict:
+    """Words wrong by speaker (cpWER, the benchmark's main measure): `ref`, `hyp`: speaker -> all their text. Speakers are
+    paired so that the fewest words are wrong; every word of one left without a partner is wrong."""
+    r, h = list(ref.values()), list(hyp.values())
+    size = max(len(r), len(h))
+    r, h = r + [""] * (size - len(r)), h + [""] * (size - len(h))
+    cost = np.array([[text_rate(a, b)[tier]["word_edits"] for b in h] for a in r])
+    wrong, words = int(cost[linear_sum_assignment(cost)].sum()), sum(text_rate(a, "")[tier]["words"] for a in r)
+    return {"wer": round(100 * wrong / max(words, 1), 1), "word_edits": wrong, "words": words}
 
 
 def clip_rate(refs: list[dict], words: list[dict]) -> dict:
@@ -117,6 +147,8 @@ if __name__ == "__main__" and len(sys.argv) > 2:  # strict.py refs.json name=wor
         words = json.load(open(path)); words = words["words"] if isinstance(words, dict) else words
         print(f"{name:26s}", json.dumps(clip_rate(refs, words), ensure_ascii=False))
 elif __name__ == "__main__":
+    swapped = speaker_rate({"a": "one two three", "b": "four five"}, {0: "four five", 1: "one two six"})
+    assert (swapped["word_edits"], swapped["words"]) == (1, 5) and speaker_rate({"a": "one two"}, {0: "one", 1: "two"})["word_edits"] == 2
     # the two errors the skeleton scorer misses must count here
     assert text_rate("the CEO said", "the CIO said")["strict"]["wer"] > 0
     assert text_rate("కలం ఇవ్వు", "కాలం ఇవ్వు")["strict"]["cer"] > 0
@@ -125,6 +157,10 @@ elif __name__ == "__main__":
     assert normalized("ఇది డిబేటబుల్(debatable) క్వశ్చన్(question).") == "ఇది debatable question"
     assert text_rate("ఇది డిబేటబుల్(debatable)", "ఇది debatable")["strict"]["wer"] == 0
     assert text_rate("मीटिंग है", "मीटिंग है।")["strict"]["wer"] == 0
+    # a space before the bracket, a tag, and a word written the other way
+    assert normalized("नो (no) नॉट (not) [laughter] एक (1) <noise>") == "no not 1"
+    both = text_rate("नो (no) है", "नो है")
+    assert both["strict"]["wer"] == 50.0 and both["either"]["wer"] == 0.0, both
     # clips: a perfect copy is 0; one wrong word and one dropped word count once each
     refs = [{"language": "x", "start": 0, "end": 5, "text": "रूमानियत में cultural determinism का बड़ा element था"},
             {"language": "y", "start": 6, "end": 9, "text": "two dry powders mixed"}]
