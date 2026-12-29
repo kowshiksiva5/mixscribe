@@ -1,15 +1,17 @@
 """Bodhan Indic-Transcribe, two models of one design (bodhan-ai/indic-transcribe-core and -flex, Indic Open Model
 License: free to run locally, credit Bodhan). Core writes Hindi, English in Indic script; Flex writes Telugu, English
-in Latin letters. No word times. They run in a process and Python environment of their own: under transformers 5.x
-their generation returns garbage (checked 20 Dec 2026, CPU and MPS)."""
+in Latin letters. No word times. The network itself is in bodhan_mlx.py; it runs in a process of its own, so its memory is free again afterwards."""
+import collections
 import gc
 import hashlib
 import json
 import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
+
+from . import weights
+from .audio import SR
+from .child import Helper
 
 BODHAN = "bodhan-ai/indic-transcribe-core"
 BODHAN_REVISION = "e083ab7dfeeddcb5c0b4a2d7df53f53e7b0f1537"  # its own Python code runs: pinned to the revision read on 20 Dec 2026
@@ -28,72 +30,50 @@ FLEX_DECODES = ("te",)
 BODHAN_WINDOW = 30.0  # it trains on clips of up to 30 s; its own long-form helper cuts at pauses into <= 30 s pieces
 SURE = 0.98  # Core's certainty of a language from which it overrules SraVaani; 0.95 to 0.995 gave about the same on the tuning recordings
 BATCH = 8  # windows decoded side by side
-ENV = Path.home() / ".cache/mixscribe-ext/bodhan-venv"
-# Our own training on top of Bodhan (eval-scripts/train): te.pt for Flex's Telugu, hi.pt for Core's Hindi.
+REPEATS = 3  # people's own tracks: what was written so often in a row cannot come once more (bodhan_mlx.barred); 3, 4 and 6 gave 22.5, 22.5 and 22.8 % words wrong on the 14 Hindi tuning calls, no rule 25.2
+GLIMPSE = 8.0  # seconds from the middle of a clip that tell its language
+BEAMS, BEAM_BATCH = 5, 32  # people's own tracks: possible texts followed side by side, and clips at a time then. 5 against 1 on 14 tuning calls each, words wrong by speaker: Telugu 38.1 -> 37.4, Hindi 22.5 -> 21.8, for a third more time. 8 clips at a time against 2, same calls: 37.36 -> 37.43 and 21.82 -> 21.88; 16 at a time: 37.34 and 21.84, twice as fast as 2 (28 Dec 2026)
+# Our own training on top of Bodhan (docs/DETAILS.md): te.pt for Flex's Telugu, hi.pt for Core's Hindi.
 # Without the file the model reads as released. hi-spelling.pt is not a better reader: Core reads the Hindi once more with it, and only
 # its spelling of English words is used (pipeline.spelled).
 TUNED = Path(os.environ.get("MIXSCRIBE_TUNED", Path.home() / ".cache/mixscribe/tuned"))
 TUNED_WEIGHT = 2.0  # how strongly a trained file counts when it does not say so itself: alpha 32 over rank 16, the first round
-# A window that loops to the 512-token limit grew Bodhan to 25 GB (hindi_051 at 26:13, 21 Dec 2026): the GPU allocator
-# kept every freed buffer. Freeing its cache above 0.15 of the recommended GPU memory (about 8 GB on a 64 GB Mac) held
-# that window at 12.9 GB with the same text.
-MPS_LOW_WATERMARK = "0.15"
-ENV_PACKAGES = ["torch==2.11.0", "torchaudio==2.11.1", "transformers==4.57.6", "sentencepiece", "soundfile", "numpy"]
-
-
-def python() -> Path:
-    """The interpreter of Bodhan's own environment, made on first use (about 1 GB of packages)."""
-    exe, ready = ENV / "bin" / "python", ENV / "ready"
-    if ready.exists():
-        return exe
-    print("first run with Bodhan: making its own Python environment (torch 2.11, transformers 4.57) ...", flush=True)
-    shutil.rmtree(ENV, ignore_errors=True)  # a half-made one from a stopped run
-    uv = shutil.which("uv")
-    steps = ([[uv, "venv", str(ENV), "--python", "3.12", "-q"], [uv, "pip", "install", "--python", str(exe), "-q", *ENV_PACKAGES]] if uv
-             else [[sys.executable, "-m", "venv", str(ENV)], [str(exe), "-m", "pip", "install", "-q", *ENV_PACKAGES]])
-    for step in steps:
-        done = subprocess.run(step, capture_output=True, text=True)
-        if done.returncode:
-            shutil.rmtree(ENV, ignore_errors=True)
-            raise RuntimeError(f"could not make its environment: {done.stderr.strip()[-300:]}")
-    ready.touch()
-    return exe
 
 
 def words(wav: Path, codes: list[str], out: Path, runs: list[tuple[float, str]] = (), apart: Path | None = None) -> dict:
     """Bodhan's two readings of `wav` (transcribe), written to `out` too. `codes`: the Indic languages that may be spoken ('te', 'hi');
     `runs`: where the talk changes from one to the other, when known (audio.language_cuts); `apart`: the voices of the
     overlaps, in a file of their own (voices.split)."""
-    part = out.with_suffix(".part.json")
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent), "PYTORCH_MPS_LOW_WATERMARK_RATIO": MPS_LOW_WATERMARK}
-    done = subprocess.run([str(python()), "-m", "mixscribe.bodhan", str(wav), json.dumps(codes), str(part), json.dumps(runs), str(apart or "")],
-                          capture_output=True, text=True, env=env)
-    if done.returncode:
-        raise RuntimeError(f"it stopped (exit {done.returncode}): {done.stderr.strip()[-400:]}")
-    part.replace(out)
-    return json.loads(out.read_text())
+    said = Helper("bodhan", str(wav), json.dumps(codes), json.dumps(runs), str(apart or "")).answer()
+    out.write_text(json.dumps(said, ensure_ascii=False))
+    return said
+
+
+def tracks_reader(codes: list[str], names: list[str] = ()) -> Helper:
+    """A process that loads what read_tracks() needs first and waits for its file. `names`: names and jargon to expect."""
+    return Helper("bodhan", "tracks", json.dumps(codes), json.dumps(names))
+
+
+def tracks_read(wav: Path, reader: Helper) -> dict:
+    """read_tracks() over the file tracks.write made."""
+    return reader.tell(str(wav)).answer()
 
 
 def spread(text: str, a: int, b: int) -> list[dict]:
     """The words of one window (first sample, one past the last) spread evenly over it: fallback times, which retime
     replaces with times from the decodes."""
-    from .audio import SR
     said, span = text.split(), (b - a) / SR
     return [{"text": w, "start": round(a / SR + i * span / max(len(said), 1), 2),
              "end": round(a / SR + (i + 1) * span / max(len(said), 1), 2), "fallback_time": True} for i, w in enumerate(said)]
 
 
 def load(flex: bool):
-    """Core or Flex on the GPU, run by Core's code."""
-    import torch
+    """Core or Flex, on the GPU."""
     from huggingface_hub import snapshot_download
-    code = snapshot_download(BODHAN, revision=BODHAN_REVISION, ignore_patterns=["nemo/*"])  # a second copy of the weights, 4.9 GB
-    if code not in sys.path:
-        sys.path.insert(0, code)
-    from indic_transcribe import IndicTranscribe
-    path = snapshot_download(FLEX, revision=FLEX_REVISION, allow_patterns=FLEX_FILES) if flex else code
-    gpu = torch.backends.mps.is_available()
-    return IndicTranscribe.from_pretrained(path, device="mps" if gpu else "cpu", dtype=torch.float16 if gpu else None)
+
+    from .bodhan_mlx import Reader
+    code = Path(snapshot_download(BODHAN, revision=BODHAN_REVISION, ignore_patterns=["nemo/*"]))  # nemo: a second copy of the weights, 4.9 GB
+    return Reader(Path(snapshot_download(FLEX, revision=FLEX_REVISION, allow_patterns=FLEX_FILES)) if flex else code, code)
 
 
 def trained_files(codes: list[str]) -> dict[str, str]:
@@ -102,83 +82,50 @@ def trained_files(codes: list[str]) -> dict[str, str]:
     return {name: hashlib.sha256((TUNED / name).read_bytes()).hexdigest()[:12] for name in names if (TUNED / name).exists()}
 
 
-def tune(model, path: Path) -> None:
-    """Add trained low-rank weights ('<layer>.down' and '<layer>.up', at the file's own 'strength') to the model's own.
+def tune(asr, path: Path) -> None:
+    """Add trained low-rank weights ('<layer>.down' and '<layer>.up', at the file's own 'strength') to the reader's own.
     A file that is damaged, or made 'for' something else, raises before anything is changed."""
-    import torch
-    parts = torch.load(path, map_location="cpu", weights_only=True)
+    parts = weights.read(path)
     if (made_for := parts.get("for", path.stem)) != path.stem:
         raise ValueError(f"it was made for {made_for}")
-    strength = float(parts.get("strength", TUNED_WEIGHT))
-    layers = {key.removesuffix(".down"): model.get_submodule(key.removesuffix(".down")).weight for key in parts if key.endswith(".down")}
-    if not layers or any((parts[f"{name}.up"].shape[0], parts[f"{name}.down"].shape[1]) != tuple(weight.shape) for name, weight in layers.items()):
-        raise ValueError("its layers are not the model's")
-    with torch.no_grad():
-        for name, weight in layers.items():
-            weight.copy_((weight.float().cpu() + strength * parts[f"{name}.up"].float() @ parts[f"{name}.down"].float()).to(weight))
+    names = [key.removesuffix(".down") for key in parts if key.endswith(".down")]
+    asr.tune({name: (parts[f"{name}.down"], parts[f"{name}.up"]) for name in names}, float(parts.get("strength", TUNED_WEIGHT)))
+
+
+def tuned(asr, name: str, trained: dict, failed: dict) -> bool:
+    """tune() with a file of TUNED, when it is there; what goes wrong is kept in `failed`: the released model can still read."""
+    if name not in trained:
+        return False
+    try:
+        tune(asr, TUNED / name)
+        return True
+    except Exception as why:
+        failed[name] = f"{type(why).__name__}: {why}"[:200]
+        return False
 
 
 def unload() -> None:
-    """Hand back the GPU memory of a model nothing refers to any more, so the next one does not load on top of it."""
-    import torch
+    """Hand back the memory of a model nothing refers to any more, so the next one does not load on top of it."""
+    import mlx.core as mx
     gc.collect()
-    if torch.backends.mps.is_available():
-        torch.mps.empty_cache()
+    mx.clear_cache()
 
 
-def batches(windows: list[tuple]) -> list[list[tuple]]:
-    """Windows (first sample, one past the last, ...) in groups of BATCH, like lengths together: what a short one is
+def batches(windows: list[tuple], size: int = 0) -> list[list[tuple]]:
+    """Windows (first sample, one past the last, ...) in groups of `size` (0 = BATCH), like lengths together: what a short one is
     padded with costs time and touches its last frames."""
     order = sorted(windows, key=lambda w: w[1] - w[0])
-    return [order[i:i + BATCH] for i in range(0, len(order), BATCH)]
-
-
-def encoded(asr, clips: list):
-    """The encoder's view of several clips at once. A clip under a second is centred in one, as the model's own code does."""
-    import numpy as np
-    import torch
-    from .audio import SR
-    short = [max(0, SR - len(clip)) for clip in clips]
-    clips = [np.pad(clip, (gap // 2, gap - gap // 2)) for clip, gap in zip(clips, short)]
-    lengths = torch.tensor([len(clip) for clip in clips])
-    batch = torch.zeros(len(clips), int(lengths.max()))
-    for row, clip in zip(batch, clips):
-        row[:len(clip)] = torch.from_numpy(clip)
-    with torch.inference_mode():
-        features, frames = asr.fe(batch.to(asr.device), lengths.to(asr.device))
-        mask = (torch.arange(features.size(2), device=asr.device)[None, :] < frames[:, None]).long()
-        return asr.model.model.encoder(features, attention_mask=mask), mask
-
-
-def heard(asr, clips: list, codes: list[str]) -> list[tuple[str, float]]:
-    """asr.identify(clip, allowed_langs=codes)[0] for several clips at once."""
-    import torch
-    from indic_transcribe import lid_from_encoder_states
-    states, _ = encoded(asr, clips)
-    with torch.inference_mode():
-        return [ranked[0] for ranked in lid_from_encoder_states(asr.model, states.last_hidden_state, states.lengths, tokenizer=asr.tokenizer, allowed_langs=codes)]
-
-
-def written(asr, clips: list, language: str) -> list[str]:
-    """asr.transcribe(clip, lang=language, mode="mixed") for several clips at once."""
-    import torch
-    from indic_transcribe import MODES
-    states, mask = encoded(asr, clips)
-    itn, romanized = MODES["mixed"]
-    prompt = asr.tokenizer.encode_prompt(language, itn=itn, romanized=romanized)
-    with torch.inference_mode():
-        rows = asr.model.generate(encoder_outputs=states, attention_mask=mask, max_new_tokens=512,
-                                  decoder_input_ids=torch.tensor([prompt] * len(clips), device=asr.device))
-    return [asr.tokenizer.decode(asr.tokenizer.strip_prompt_and_trim(row, prompt)) for row in rows.tolist()]
+    size = size or BATCH
+    return [order[i:i + size] for i in range(0, len(order), size)]
 
 
 def agreed_runs(core, audio, codes: list[str], runs: list[tuple[float, str]], window: float) -> list[tuple[float, str]]:
     """`runs` after Core has listened to every stretch: where it is SURE of the other language it is right far more often
     than SraVaani, which writes hard Telugu talk as something like Marathi; where it is not, SraVaani is. Neighbours that
     now have one language are one run."""
-    from .audio import SR, language_cuts
+    from .audio import language_cuts
     agreed, windows = [], language_cuts(audio, runs, window, window / 2)
-    named = {w[:2]: found for group in batches(windows) for w, found in zip(group, heard(core, [audio[a:b] for a, b, _ in group], codes))}
+    named = {w[:2]: found for group in batches(windows) for w, found in zip(group, core.heard([audio[a:b] for a, b, _ in group], codes))}
     for a, b, told in windows:
         language, certainty = named[a, b]
         language = language if certainty >= SURE or told is None else told
@@ -200,22 +147,12 @@ def transcribe(audio, codes: list[str], runs: list[tuple[float, str]] = (), wind
     runs = agreed_runs(asr, audio, codes, runs, window) if len(codes) > 1 and len(runs) > 1 else []
     windows = language_cuts(audio, runs, window, window / 2)
     open_ones = [w for w in windows if len(codes) > 1 and w[2] is None]
-    guessed = {w[:2]: found[0] for group in batches(open_ones) for w, found in zip(group, heard(asr, [audio[a:b] for a, b, _ in group], codes))}
+    guessed = {w[:2]: found[0] for group in batches(open_ones) for w, found in zip(group, asr.heard([audio[a:b] for a, b, _ in group], codes))}
     named = [(a, b, codes[0] if len(codes) == 1 else told or guessed[a, b]) for a, b, told in windows]
     clips = [(0, len(clip), n) for n, clip in enumerate(apart)]
     spoken = {n: codes[0] for *_, n in clips} if len(codes) == 1 else {
-        n: found[0] for group in batches(clips) for (*_, n), found in zip(group, heard(asr, [apart[n] for *_, n in group], codes))}
+        n: found[0] for group in batches(clips) for (*_, n), found in zip(group, asr.heard([apart[n] for *_, n in group], codes))}
     said, trained, failed = {}, trained_files(codes), {}
-
-    def tuned(name: str) -> bool:
-        if name not in trained:
-            return False
-        try:
-            tune(asr.model, TUNED / name)
-            return True
-        except Exception as why:  # whatever is wrong with the file, the released model can still read
-            failed[name] = f"{type(why).__name__}: {why}"[:200]
-            return False
 
     for flex in (False, True):
         if flex:
@@ -224,15 +161,15 @@ def transcribe(audio, codes: list[str], runs: list[tuple[float, str]] = (), wind
         asr = asr or load(flex)
         for language in sorted(codes, key=lambda code: (code in FLEX_DECODES) == flex):  # the model's own language last: its training is for that one only
             if (language in FLEX_DECODES) == flex:
-                tuned(f"{language}.pt")
+                tuned(asr, f"{language}.pt", trained, failed)
             for group in batches([w for w in named if w[2] == language]):
-                said |= dict(zip(((flex, *w[:2]) for w in group), written(asr, [audio[a:b] for a, b, _ in group], language)))
+                said |= dict(zip(((flex, *w[:2]) for w in group), asr.written([audio[a:b] for a, b, _ in group], language)))
             for group in batches([c for c in clips if spoken[c[2]] == language and (language in FLEX_DECODES) == flex]):
-                said |= dict(zip((n for *_, n in group), written(asr, [apart[n] for *_, n in group], language)))
+                said |= dict(zip((n for *_, n in group), asr.written([apart[n] for *_, n in group], language)))
         hindi = [w for w in named if w[2] == "hi"]
-        if not flex and hindi and tuned("hi-spelling.pt"):  # after everything Core reads as released
+        if not flex and hindi and tuned(asr, "hi-spelling.pt", trained, failed):  # after everything Core reads as released
             for group in batches(hindi):
-                said |= dict(zip((("spelling", *w[:2]) for w in group), written(asr, [audio[a:b] for a, b, _ in group], "hi")))
+                said |= dict(zip((("spelling", *w[:2]) for w in group), asr.written([audio[a:b] for a, b, _ in group], "hi")))
     asr = None
     unload()
 
@@ -243,12 +180,53 @@ def transcribe(audio, codes: list[str], runs: list[tuple[float, str]] = (), wind
     return {"words": reading(True), "second": reading(False), "apart": [said[n] for *_, n in clips], "spelling": spelling, "trained": trained, "failed": failed}
 
 
-if __name__ == "__main__":  # python -m mixscribe.bodhan <wav> <["te", "hi"]> <out.json> <[[second, language], ...]> <voices.wav or "">, in Bodhan's environment
-    from .audio import SR, decode
-    from .child import stop_with_parent
+def spoken_in(core, clips: list, told: list[str | None], codes: list[str]) -> list[str]:
+    """The language of each clip: what SraVaani heard (`told`), unless Core, from a look at its middle, is SURE of the other one. On
+    184 clips of 28 calls (29 Dec 2026) that was right in every one, as with Core on the whole clip, for a third of the time."""
+    size = int(GLIMPSE * SR)
+    seen = [clip[max(0, (len(clip) - size) // 2):][:size] for clip in clips]
+    found = {n: core_says for group in batches([(0, len(clip), n) for n, clip in enumerate(seen)])
+             for (*_, n), core_says in zip(group, core.heard([seen[n] for *_, n in group], codes))}
+    usual = next((code for code, _ in collections.Counter(filter(None, told)).most_common(1)), None)  # where SraVaani heard nothing it can write
+    return [language if certainty >= SURE else told[n] or usual or language for n, (language, certainty) in sorted(found.items())]
+
+
+def read_tracks(asked, codes: list[str], names: list[str] = ()) -> dict:
+    """People's own tracks (tracks.cut), each clip read once by the trained reader of its language: 'texts', 'languages'.
+    `asked` gives the clips, and the language SraVaani heard in each, once the first model is there."""
+    asr = load(codes[0] in FLEX_DECODES if len(codes) == 1 else False)
+    clips, told = asked()
+    spoken = [codes[0]] * len(clips) if len(codes) == 1 else spoken_in(asr, clips, told, codes)
+    said, trained, failed = {}, trained_files(codes), {}
+    for flex in (False, True):
+        mine = [(0, len(clip), n) for n, clip in enumerate(clips) if (spoken[n] in FLEX_DECODES) == flex]
+        if not mine:
+            continue
+        if flex and len(codes) > 1:
+            asr = None
+            unload()
+            asr = load(True)
+        for language in sorted({spoken[n] for *_, n in mine}):
+            tuned(asr, "hi-spelling.pt" if language == "hi" else f"{language}.pt", trained, failed)
+            for group in batches([w for w in mine if spoken[w[2]] == language], BEAM_BATCH):
+                said |= dict(zip((n for *_, n in group), asr.written([clips[n] for *_, n in group], language, REPEATS, BEAMS, asr.names(names))))
+    return {"texts": [said[n] for n in range(len(clips))], "languages": spoken, "trained": trained, "failed": failed}
+
+
+if __name__ == "__main__":  # python -m mixscribe.bodhan <wav> <["te", "hi"]> <[[second, language], ...]> <voices.wav or "">
+    from .audio import decode
+    from .child import order, stop_with_parent
     stop_with_parent()
+    if sys.argv[1] == "tracks":  # python -m mixscribe.bodhan tracks <codes> <["name", ...]>, then its order: tracks.wav
+        from . import tracks
+
+        def asked():
+            wav = Path(order())
+            return tracks.read(wav), [row.get("told") for row in json.loads(wav.with_suffix(".json").read_text())]
+        print(json.dumps(read_tracks(asked, json.loads(sys.argv[2]), json.loads(sys.argv[3])), ensure_ascii=False))
+        sys.exit()
     voices = []
-    if sys.argv[5]:
-        both = decode(Path(sys.argv[5]))
-        voices = [both[int(row["at"] * SR):int(row["to"] * SR)] for row in json.loads(Path(sys.argv[5]).with_suffix(".json").read_text())]
-    Path(sys.argv[3]).write_text(json.dumps(transcribe(decode(Path(sys.argv[1])), json.loads(sys.argv[2]), json.loads(sys.argv[4]), apart=voices), ensure_ascii=False))
+    if sys.argv[4]:
+        both = decode(Path(sys.argv[4]))
+        voices = [both[int(row["at"] * SR):int(row["to"] * SR)] for row in json.loads(Path(sys.argv[4]).with_suffix(".json").read_text())]
+    print(json.dumps(transcribe(decode(Path(sys.argv[1])), json.loads(sys.argv[2]), json.loads(sys.argv[3]), apart=voices), ensure_ascii=False))

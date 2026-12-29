@@ -44,24 +44,89 @@ def overlaps(probs: np.ndarray, stride: float) -> list[tuple[float, float]]:
 
 
 def _splitter():
-    """The model as a function: samples -> two arrays of samples. Two parts of the port are replaced, with the same sound
-    to 100 dB: it built all 24 layers in memory before computing any, and its last step, a transposed convolution, took
-    3 GB for 6 seconds. Now 1.6 GB instead of 8."""
+    """The model as a function: samples -> two arrays of samples. Parts of the port are replaced, half the time and
+    memory for the same sound (50 dB below it is what differs): it built all 24 layers in memory before computing any; its
+    last step, a transposed convolution, took 3 GB for 6 seconds; its convolutions left most of the graphics card idle; its
+    attention worked out the same weights twice; and all was in full precision."""
     from huggingface_hub import hf_hub_download
     from .denoise import code_dir
     weights = hf_hub_download(WEIGHTS, "model_fp32.safetensors", revision=WEIGHTS_REVISION)  # first: offline and not here yet, it stops before any git clone
     sys.path.insert(0, str(code_dir(CODE_REPO, CODE_REVISION, CODE_DIR)))
     import mlx.core as mx
     from decoder import Decoder_MLX
+    from dilated_dense_net import DilatedDenseNet_MLX
     from mlx.utils import tree_unflatten
     from mossformer2_ss_16k import MossFormer2_SS_16K_MLX
+    from clayernorm import CLayerNorm_MLX
+    from convmodule import ConvModule_MLX
+    from flash_sharea_ffconvm import FLASH_ShareA_FFConvM_MLX
+    from gated_fsmn_block_dilated import Gated_FSMN_Block_Dilated_MLX
     from mossformerblock_gfsmn import MossformerBlock_GFSMN_MLX
+    from scalenorm import ScaleNorm
+
+    HALF = mx.float16  # inside the layers; what goes from one to the next, and every norm, is in full
+
+    def sized(self, x):  # ScaleNorm; a sum of squares does not fit into half precision
+        x = x.astype(mx.float32)
+        return (x * (self.g / mx.maximum(mx.linalg.norm(x, axis=-1, keepdims=True) * self.scale, self.eps))).astype(HALF)
+
+    def levelled(self, x):  # CLayerNorm
+        return mx.fast.layer_norm(x, self.weight, self.bias, self.eps)
 
     def layer_by_layer(self, x, mask=None):
         for attention, memory in zip(self.layers, self.fsmn):
-            x = memory(attention(x, mask=mask))
-            mx.eval(x)
+            x = attention(x)
+            x = x + memory(x.astype(HALF))
+            mx.async_eval(x)
         return x
+
+    def remembered(self, x):  # Gated_FSMN_Block_Dilated without its own sum
+        return self.conv2(self.norm2(self.gated_fsmn(self.norm1(self.prelu(self.conv1(x))))))
+
+    def attention(self, x, mask=None):  # near: within 256 frames; far: over all of them, by way of the 128 channels of the keys
+        frames, group = x.shape[1], self.group_size
+        late, now = mx.split(x, 2, -1)
+        moved = mx.concatenate([mx.pad(late[:, :-1], [(0, 0), (1, 0), (0, 0)]), now], -1)
+        hidden = self.to_hidden(moved)
+        marks = self.to_qk(moved)[0, None] * self.qk_offset_scale.gamma[:, None] + self.qk_offset_scale.beta[:, None]
+        marks = self.rotary_pos_emb(marks)  # [near asks, far asks, near answers, far answers]
+        fill = [(0, 0), (0, -frames % group), (0, 0)]
+        near_q, _, near_k, _ = mx.pad(marks, fill).reshape(4, -1, group, marks.shape[-1])
+        weight = mx.square(mx.maximum((near_q / 16) @ (near_k / 16).swapaxes(1, 2), 0))
+        near = (weight @ mx.pad(hidden, fill).reshape(-1, group, hidden.shape[-1])).reshape(1, -1, hidden.shape[-1])[:, :frames]
+        far = marks[1:2] @ ((marks[3:4] / frames ** 0.5).swapaxes(1, 2) @ hidden / frames ** 0.5)
+        (v, u), (heard_v, heard_u) = mx.split(hidden, 2, -1), mx.split(near + far, 2, -1)
+        return x + self.to_out(heard_u * v * mx.sigmoid(heard_v * u))
+
+    # Every channel of the output reads its own EACH channels of the input, W points that are DIL apart.
+    apart = mx.fast.metal_kernel(name="wide", input_names=["inp", "weight"], output_names=["out"], source="""
+        const int L = inp_shape[1], C = inp_shape[2], chan = thread_position_in_grid.x, time = thread_position_in_grid.y;
+        const device T* w = weight + chan * W * EACH;
+        T acc = 0;
+        for (int k = 0; k < W; ++k) {
+            const int at = time - PAD + k * DIL;
+            if (at < 0 || at >= L) continue;
+            const device T* p = inp + at * C + chan * EACH;
+            for (int e = 0; e < EACH; ++e) acc += p[e] * w[k * EACH + e];
+        }
+        out[time * (C / EACH) + chan] = acc;""")
+
+    def each_channel(self, x):  # [1, frames, channels], the same shape out
+        return x + apart(inputs=[x, self.weight], grid=(self.in_channels, x.shape[1], 1), threadgroup=(32, 8, 1),
+                         template=[("T", x.dtype), ("W", self.kernel_size), ("EACH", 1), ("DIL", 1), ("PAD", self.padding)],
+                         output_shapes=[x.shape], output_dtypes=[x.dtype])[0]
+
+    def dense(self, x):  # [1, frames, 1, channels], the same shape out
+        heard = out = x[:, :, 0]
+        for i, (conv, norm, bend) in enumerate(zip(self.convs, self.norms, self.prelus)):
+            weight, wide = conv.weight, 2 ** i  # [channels, points, 1, inputs of a channel]
+            out = apart(inputs=[heard, weight], grid=(self.in_channels, x.shape[1], 1), threadgroup=(32, 8, 1),
+                        template=[("T", x.dtype), ("W", weight.shape[1]), ("EACH", weight.shape[3]), ("DIL", wide), ("PAD", wide * (self.lorder - 1))],
+                        output_shapes=[(1, x.shape[1], self.in_channels)], output_dtypes=[x.dtype])[0]
+            whole = out.astype(mx.float32)
+            out = bend(((whole - whole.mean(1, keepdims=True)) * mx.rsqrt(whole.var(1, keepdims=True) + norm.eps) * norm.weight + norm.bias).astype(HALF))
+            heard = mx.concatenate([out, heard], -1)
+        return out[:, :, None]
 
     def overlap_add(self, x):  # [1, features, frames] -> [1, samples]; a frame is two strides long
         half = self.stride
@@ -70,10 +135,12 @@ def _splitter():
         none = mx.zeros((1, half))
         return (mx.concatenate([frames[..., :half].reshape(1, -1), none], 1) + mx.concatenate([none, frames[..., half:].reshape(1, -1)], 1))
 
-    MossformerBlock_GFSMN_MLX.__call__, Decoder_MLX.__call__ = layer_by_layer, overlap_add
-    mx.set_cache_limit(1 << 29)
+    ScaleNorm.__call__, CLayerNorm_MLX.__call__, Gated_FSMN_Block_Dilated_MLX.__call__ = sized, levelled, remembered
+    MossformerBlock_GFSMN_MLX.__call__, FLASH_ShareA_FFConvM_MLX.__call__, ConvModule_MLX.__call__ = layer_by_layer, attention, each_channel
+    Decoder_MLX.__call__, DilatedDenseNet_MLX.__call__ = overlap_add, dense
+    mx.set_cache_limit(3 << 29)
     model = MossFormer2_SS_16K_MLX(types.SimpleNamespace(**SHAPE))
-    model.update(tree_unflatten(list(mx.load(weights).items())))
+    model.update(tree_unflatten([(name, value.astype(HALF) if (".layers." in name or ".fsmn." in name) and not name.endswith(".g") else value) for name, value in mx.load(weights).items()]))
 
     def split(samples):
         pair = model(mx.array(samples[None]))

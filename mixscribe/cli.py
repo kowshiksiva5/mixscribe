@@ -1,8 +1,11 @@
 """mixscribe: transcribe recordings, above all those where people switch between Hindi, Telugu and English.
 
-  mixscribe call.m4a                              audio in, transcript out: it decides how much work the recording needs.
-                                                  Read transcript.html; a draft of it is there long before the end
+  mixscribe call.m4a                              audio in, transcript out: read transcript.html
+  mixscribe monday.m4a tuesday.m4a Calls/         several, one after the other; of a folder, every recording not done yet
+  mixscribe finder                                puts "Transcribe" into Finder's right-click menu, for days without a terminal
+  mixscribe call.m4a --full                       the 30B model reads along: slower, up to 32 GB of memory
   mixscribe call.m4a --names "0=Asha,1=Me"        name the speakers once you know them (instant, nothing is decoded again)
+  mixscribe call.m4a --terms "Priya,Kubernetes"   names and jargon to expect: more of them come out right
   mixscribe focus call.mixscribe 05:10-05:50      decode the lines that matter several more times
   mixscribe selfcheck
 
@@ -14,11 +17,15 @@ to fetch a missing model, run once with HF_HUB_OFFLINE=0.
 import argparse
 import collections
 import concurrent.futures
+import contextlib
+import fcntl
 import hashlib
 import itertools
 import json
 import os
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -28,10 +35,15 @@ import numpy as np
 os.environ["PYTHONSAFEPATH"] = "1"  # the engines start with python -m: never from a folder called mixscribe where the user happens to be
 os.environ.setdefault("HF_HUB_OFFLINE", "1")  # before any model library is loaded: read models from disk, ask the network nothing
 
-from . import audio, bodhan, denoise, feelings, page, pipeline, sounds, speakers, voices  # noqa: E402
-from .engines import HINGLISH, SRAVAANI_WRITES, TRANSLATE, WHISPER, Nemotron, language_shares, native_opinion, prompt_for, second_opinion  # noqa: E402
+from . import audio, bodhan, denoise, feelings, finder, page, pipeline, sounds, speakers, tracks, voices  # noqa: E402
+from .child import Helper  # noqa: E402
+from .engines import HINGLISH, SRAVAANI_WRITES, TRANSLATE, WHISPER, Nemotron, language_shares, prompt_for, second_opinion  # noqa: E402
+from .sravaani import native_opinion  # noqa: E402
 from .text import script_of, script_runs  # noqa: E402
 
+RECORDINGS = {".m4a", ".mp3", ".wav", ".aac", ".ogg", ".opus", ".flac", ".aiff", ".aif", ".caf", ".amr", ".3gp", ".wma", ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
+ONE_AT_A_TIME = Path.home() / ".cache/mixscribe/running"  # a run holds this file, the next one waits: two would need twice the memory
+NAMES = Path.home() / ".config/mixscribe/names.txt"  # one a line
 CLEARLY, MIN_SHARED = 1.25, 20  # another engine is also run when it shares this much more with the first decode on some sample
 ALSO = 0.5  # ... or when it shares at least half as many words as the best one over all samples: one more voter, a better transcript
 INDIC_SCRIPTS = {"hi", "te", "ta", "kn", "ml", "bn", "gu", "pa", "or"}
@@ -41,6 +53,7 @@ WRITTEN_IN = {"hindi": "hi", "marathi": "hi", "telugu": "te", "tamil": "ta", "ka
 SPOKEN_NATIVE = 0.5  # share of SraVaani's words in an Indic script above which the talk is taken to be Indic speech
 START_TIME, SECOND_DECODE = (45.0, 0.13), 0.09  # what a run takes on an M4 Max: seconds, then shares of the recording's length
 QUICK_TIME, QUICK_NOISE = (45.0, 0.05), 0.02  # the same for --quick: 119 s for 25 minutes, 148 s in a noisy room (26 Dec 2026)
+LIGHT_TIME, SPLIT_TIME = (15.0, 0.013), 0.085  # the same for the light way (each_alone), and per second the splitter hears: 16 s for 1 minute, 34 s for 25, 102 s for a 32-minute meeting with 163 overlaps (29 Dec 2026, the Mac busy with other work)
 ENGLISH_TALK = 0.1  # ... and below which it is English talk (0 to 0.05 there; 0.2 in a call that is one fifth Hindi)
 LANGUAGE_CODES = {"hindi": "hi", "telugu": "te", "tamil": "ta", "kannada": "kn", "malayalam": "ml", "bengali": "bn", "gujarati": "gu",
                   "punjabi": "pa", "odia": "or", "marathi": "mr", "urdu": "ur", "english": "en"}
@@ -230,6 +243,11 @@ def second_engines(languages: list[str], wav: Path, words: list[dict], duration:
             "engines": [{"engine": choices[x][0], "language": x, "words": second_opinion(*choices[x], wav, [(0.0, duration)])[0]} for x in kept]}
 
 
+def known_names(file: Path = NAMES) -> list[str]:
+    """The names and jargon to expect in every recording, for the reader of people's own tracks."""
+    return [line.strip() for line in file.read_text().splitlines() if line.strip() and not line.startswith("#")] if file.exists() else []
+
+
 def claim(work: Path, src: Path, languages: list[str], terms: list[str]) -> dict:
     """Tie the work folder to one recording and its settings; returns its record ({'seconds': spent so far, ...}).
     Another recording is refused: its cached audio and decodes would be taken for this one's. The same recording
@@ -244,7 +262,7 @@ def claim(work: Path, src: Path, languages: list[str], terms: list[str]) -> dict
         if (was["languages"], was["terms"]) == (languages, terms):
             now["seconds"] = was["seconds"]
         else:
-            for stale in [*work.glob("decode_*.json"), work / "second_engine.json", work / "sravaani.json", work / "voices_sravaani.json", *work.glob("bodhan*.json"), work / "english.json"]:
+            for stale in [*work.glob("decode_*.json"), work / "second_engine.json", work / "sravaani.json", work / "voices_sravaani.json", *work.glob("tracks_*.json"), *work.glob("bodhan*.json"), work / "english.json"]:
                 stale.unlink(missing_ok=True)
             print("languages or terms changed since the last run: decoding again (audio and speakers are kept)")
     elif work.exists() and any(work.iterdir()):
@@ -277,10 +295,14 @@ def transcribe(args) -> Path:
     t0 = time.time()
 
     run = claim(work, src, languages, terms)
-    wavs = audio.prepare(src, work, ["raw", "hp"])
+    # Engines are started before their turn, each loads its model while the one before is at work. One that is not needed after all ends with its Helper
+    language_file = work / "language.json"
+    listener = Helper("engines", "languages") if languages == ["auto"] and not language_file.exists() else None
+    wavs = audio.prepare(src, work, ["raw"])
     samples = {name: audio.load(path) for name, path in wavs.items()}
     if len(samples["raw"]) < audio.SR:
         sys.exit(f"{src.name}: less than a second of audio")
+    threading.Thread(target=page.small_copy, args=(wavs["raw"],), daemon=True).start()  # made by the time the page needs it
     gain = work / "gain_db.txt"
     levels = {**audio.level_report(samples["raw"]), "gain_db": float(gain.read_text()) if gain.exists() else 0.0}
     duration = levels["seconds"]
@@ -288,13 +310,9 @@ def transcribe(args) -> Path:
           + (f", a very quiet recording: lifted {levels['gain_db']:.0f} dB" if levels["gain_db"] > 15 else ""))
     noisy = levels["speech_minus_floor_db"] < audio.NOISY_DB
     plans = pipeline.NOISY_PASS_PLANS if noisy else pipeline.PASS_PLANS
-    if noisy:
-        print("a noisy room: SraVaani and the third decode get a denoised copy", flush=True)
     # Naming the speakers of a quick transcript stays quick; an earlier full run is not thrown away for less
-    quick = (args.quick or bool(names) and was.get("quick", False)) and not any(work.glob("decode_*.json"))
-    if not any(work.glob("decode_*.json")):
-        fixed, share = QUICK_TIME if quick else START_TIME
-        print(f"ready in about {clock(fixed + duration * (share + ((QUICK_NOISE if quick else SECOND_DECODE) if noisy else 0)))} on an M4 Max", flush=True)
+    decoded = any(work.glob("decode_*.json"))
+    quick = (args.quick or bool(names) and was.get("quick", False)) and not decoded
 
     diar_file = work / "speakers.npz"
     if args.no_speakers:
@@ -312,13 +330,43 @@ def transcribe(args) -> Path:
     stride = diar["stride"] if diar else 0.01
 
     left_out = []  # what the reader of the transcript has to know is missing from it
+    apart_file = work / "voices.wav"
+
+    def taken_apart():
+        """Both voices of every stretch where two talk at once, for SraVaani and Bodhan to read."""
+        if not (diar and voices.overlaps(diar["probs"], stride)):
+            return []
+        if apart_file.with_suffix(".json").exists() or not any(work.glob("bodhan*.json")):  # else Bodhan has read this recording without them
+            try:
+                return voices.apart(wavs["raw"], diar_file, apart_file)
+            except RuntimeError as failed:
+                print(f"voices not taken apart: {failed}", flush=True)
+        left_out.append("the quieter voice in places where two talk at once: they were not taken apart (a run into a new --out folder, "
+                        "the first time with HF_HUB_OFFLINE=0 in front, does it)")
+        return []
+
+    def not_words():
+        cache = work / "sounds.json"
+        try:
+            return json.loads(cache.read_text()) if cache.exists() else sounds.heard(wavs["raw"], cache)
+        except RuntimeError as failed:
+            print(f"sounds left out: {failed}", flush=True)
+            left_out.append("sounds that are not words (their model could not run)")
+            return []
+
+    # Each in a process of its own, beside the language check: they need nothing it finds. One after the other, or the three
+    # together hold 9.6 GB; the voices first, the readers wait for them.
+    beside = concurrent.futures.ThreadPoolExecutor(1)
+    apart = beside.submit(taken_apart)
+    unread = not any((work / name).exists() for name in ("sravaani.json", "tracks_sravaani.json"))
+    sravaani = [beside.submit(Helper, "sravaani")] if unread and (languages == ["auto"] or set(languages) & set(WRITTEN_IN)) else []
+    found = beside.submit(not_words)
     if languages == ["auto"]:
-        cache = work / "language.json"
-        if not cache.exists():
-            cache.write_text(json.dumps(language_shares(wavs["raw"], talk_windows(activity, stride, duration))))
-        languages = recognised(json.loads(cache.read_text()))
+        if not language_file.exists():
+            language_file.write_text(json.dumps(language_shares(wavs["raw"], talk_windows(activity, stride, duration), listener)))
+        languages = recognised(json.loads(language_file.read_text()))
         print(f"languages: {', '.join(languages)}", flush=True)
-        if other := unexpected(json.loads(cache.read_text())):
+        if other := unexpected(json.loads(language_file.read_text())):
             print(f"this sounds like {other}, which is not found by itself: the transcript may be wrong. "
                   f"--languages takes any of: {', '.join(LANGUAGE_CODES)}", flush=True)
             left_out.append(f"what is said in {other}: it was heard but not asked for, and the text may be wrong there (run again with --languages {other})")
@@ -344,10 +392,24 @@ def transcribe(args) -> Path:
         tell(f"decode {n + 1} of the whole recording ({variant} audio) ...")
         decode(f"{variant}@{first:.0f}", variant, first, primer_first=n % 2 == 1)
 
-    indic = {lang: WRITTEN_IN[lang] for lang in languages if lang in WRITTEN_IN}
+    # English alone is read by the trained Hindi reader, which writes English in English letters
+    read_as = ["hindi", "english"] if languages == ["english"] and not args.full and not decoded and bodhan.trained_files(["hi"]) else languages
+    indic = {lang: WRITTEN_IN[lang] for lang in read_as if lang in WRITTEN_IN}
+    if sravaani and not indic:
+        sravaani.pop().result().dismiss()
     native_cache = work / "sravaani.json"
     # by language, not script: Marathi shares Hindi's script, and Bodhan's Hindi decoder is not a Marathi one
-    bodhan_codes = [LANGUAGE_CODES[lang] for lang in languages if LANGUAGE_CODES.get(lang) in bodhan.BODHAN_WRITES]
+    bodhan_codes = [LANGUAGE_CODES[lang] for lang in read_as if LANGUAGE_CODES.get(lang) in bodhan.BODHAN_WRITES]
+    # The light way: every person's own track (each_alone), and never the main engine unless --full asks for it. It needs the
+    # trained readers: the released ones did not learn to read one person alone. A folder made the other way stays as it is.
+    light = not args.full and not decoded and not (names and was.get("quick")) and bool(bodhan_codes) and (
+        len(bodhan_codes) == len(indic) == len(bodhan.trained_files(bodhan_codes)))
+    if noisy and not light:
+        print("a noisy room: SraVaani and the third decode get a denoised copy", flush=True)
+    if not decoded and not (work / "tracks_bodhan.json").exists():
+        fixed, more = LIGHT_TIME if light else QUICK_TIME if quick else START_TIME
+        fixed += SPLIT_TIME * sum(b - a + 2 * voices.PAD for a, b in voices.overlaps(diar["probs"], stride)) if light and diar else 0
+        print(f"ready in about {clock(fixed + duration * (more + ((QUICK_NOISE if quick else SECOND_DECODE) if noisy and not light else 0)))} on an M4 Max", flush=True)
 
     def opinion():
         nonlocal noisy, plans
@@ -364,7 +426,7 @@ def transcribe(args) -> Path:
         if not indic:
             return []
         try:
-            said = native_opinion(heard, indic)
+            said = native_opinion(heard, indic, helper=sravaani.pop().result() if sravaani else None)
         except RuntimeError as failed:
             print(f"SraVaani left out: {failed}", flush=True)
             left_out.append("SraVaani, which times the words of Hindi and Telugu, could not run")
@@ -398,20 +460,7 @@ def transcribe(args) -> Path:
             left_out.append(f"what our own training adds ({name} could not be used)")
         return said
 
-    apart_file = work / "voices.wav"
-
-    def taken_apart():
-        """Both voices of every stretch where two talk at once, for SraVaani and Bodhan to read."""
-        if not (diar and bodhan_codes and voices.overlaps(diar["probs"], stride)):
-            return []
-        if apart_file.with_suffix(".json").exists() or not any(work.glob("bodhan*.json")):  # else Bodhan has read this recording without them
-            try:
-                return voices.apart(wavs["raw"], diar_file, apart_file)
-            except RuntimeError as failed:
-                print(f"voices not taken apart: {failed}", flush=True)
-        left_out.append("the quieter voice in places where two talk at once: they were not taken apart (a run into a new --out folder, "
-                        "the first time with HF_HUB_OFFLINE=0 in front, does it)")
-        return []
+    share = lambda words: sum(script_of(w["text"]) in INDIC_SCRIPTS for w in words) / max(len(words), 1)
 
     def said_at_once(rows, texts):
         """What SraVaani and Bodhan both heard in each of those voices (voices.read)."""
@@ -427,16 +476,7 @@ def transcribe(args) -> Path:
             return []
         return voices.read(rows, json.loads(cache.read_text()), texts)
 
-    def not_words():
-        cache = work / "sounds.json"
-        try:
-            return json.loads(cache.read_text()) if cache.exists() else sounds.heard(wavs["raw"], cache)
-        except RuntimeError as failed:
-            print(f"sounds left out: {failed}", flush=True)
-            left_out.append("sounds that are not words (their model could not run)")
-            return []
-
-    def write(words, blocks, timed, todo, found, moods=(), draft=False):
+    def write(words, blocks, timed, todo, found, moods=(), draft=False, english=None):
         """The transcript files for one vote; returns its receipt. The draft writes only what is read: transcript.json
         and the subtitles are there once the text is final."""
         second = [{"engine": name, "words": timed[name]["words"]} for name in timed if timed[name].get("witness")]
@@ -460,7 +500,7 @@ def transcribe(args) -> Path:
         shown = with_sounds(words, found)
         turns, checks = page.lines(shown, names, moods), page.spots(shown, receipt, seconds)
         facts = f"{clock(duration)} long, {len(words)} words, {receipt['confirmed_share']:.0%} heard by more than one engine or decode" + (", made with --quick" if quick else "")
-        missing = [f"Not in this transcript: {'; '.join(left_out)}."] if left_out else []
+        missing = [f"Not in this transcript: {'; '.join(dict.fromkeys(left_out))}."] if left_out else []
         (out / "transcript.html").write_text(page.render(turns, checks, src.stem, facts, missing, duration, wavs["raw"], draft))
         (out / "transcript.md").write_text(render_markdown(shown, turns, checks, src.stem, receipt, second, draft))
         if not draft:
@@ -468,13 +508,27 @@ def transcribe(args) -> Path:
             (out / "transcript.json").write_text(json.dumps({"receipt": receipt, "blocks": blocks, "words": words, "sounds": found, "feelings": moods, "second": second, "english": english}, ensure_ascii=False, indent=1))
         return receipt
 
-    def finish(words, blocks, timed, todo):
+    def translated():
+        """The main engine's English translation, window by window."""
+        cache = work / "english.json"
+        if not cache.exists():
+            state["engine"] = state["engine"] or Nemotron()
+            rows = []
+            for a, b in pipeline.plan_windows(duration):
+                text = state["engine"].transcribe(samples["raw"][int(a * audio.SR):int(b * audio.SR)], TRANSLATE, timestamps=False)["text"]
+                rows.append({"start": a, "end": b, "text": text})
+            cache.write_text(json.dumps(rows, ensure_ascii=False))
+        return json.loads(cache.read_text())
+
+    feelings_file, feeler = work / "feelings.json", []
+
+    def finish(words, blocks, timed, todo, english=None):
         """How the speakers sound, and the files."""
         state["engine"] = None  # the main model has done its work: its memory is free for the next one
         mx.clear_cache()
         tell("listening to how the speakers sound")
         try:
-            moods = feelings.judged(wavs["raw"], feelings.pieces(speakers.turns(words)), work / "feelings.json")
+            moods = feelings.judged(wavs["raw"], feelings.pieces(speakers.turns(words)), feelings_file, feeler.pop() if feeler else None)
         except RuntimeError as failed:
             print(f"feelings left out: {failed}", flush=True)
             left_out.append("how the speakers sound (its model could not run)")
@@ -482,7 +536,7 @@ def transcribe(args) -> Path:
 
         run["seconds"] += round(time.time() - t0)
         (work / "run.json").write_text(json.dumps(run, ensure_ascii=False, indent=1))
-        receipt = write(words, blocks, timed, todo, found, moods)
+        receipt = write(words, blocks, timed, todo, found, moods, english=english)
         if english:
             (out / "english.md").write_text(f"# {src.stem}: machine translation, not checked\n\n" + "\n\n".join(f"**[{clock(r['start'])}]** {r['text']}" for r in english))
         print(json.dumps({k: receipt[k] for k in ("words", "confirmed_share", "mean_agreement", "coverage", "speech_but_few_words", "not_settled", "wall_seconds")}))
@@ -500,22 +554,72 @@ def transcribe(args) -> Path:
         tell(f"a draft to read now: {out / 'transcript.html'}")
         return words, blocks, early, []
 
-    english = None
-    try:
-        bodhan.python()  # two of the helpers live in this environment: made once, before they start together
-    except RuntimeError as failed:
-        print(f"Bodhan and the sounds need it: {failed}", flush=True)
+    def each_alone(at_once):
+        """Every person's own track read by itself (tracks): (words, block rows, readings), or None where that cannot be done:
+        then the engines read the whole room."""
+        codes, wav = bodhan_codes, work / "tracks.wav"
+        both = audio.load(apart_file) if at_once else None
+        heard_file, said_file = work / "tracks_sravaani.json", work / "tracks_bodhan.json"
 
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:  # all have left memory before the main engine (20 GB) loads
-        found, apart = pool.submit(not_words), pool.submit(taken_apart)
+        def file_of(runs=None):
+            return tracks.write(*tracks.cut(samples["raw"], diar["probs"], stride, at_once, both, runs), wav)
+        # after the sounds: more than two models at a time would hold too much
+        reader = [] if said_file.exists() else [beside.submit(bodhan.tracks_reader, codes, list(dict.fromkeys(terms + known_names())))]
+        try:
+            if not heard_file.exists():
+                rows = file_of()
+                said = native_opinion(wav, indic, [(row["at"], row["to"]) for row in rows], sravaani.pop().result() if sravaani else None)
+                heard_file.write_text(json.dumps(tracks.placed(rows, said), ensure_ascii=False))
+                tell("SraVaani has read every person's track")
+            heard = json.loads(heard_file.read_text())
+            if not said_file.exists():
+                rows = file_of(tracks.languages(heard, codes) if len(codes) > 1 else None)
+                if not feelings_file.exists():
+                    feeler.append(Helper("feelings"))
+                said = bodhan.tracks_read(wav, reader.pop().result())
+                said_file.write_text(json.dumps(said | {"rows": rows}, ensure_ascii=False))
+                tell("Bodhan has read every person's track")
+        except RuntimeError as failed:
+            print(f"people's own tracks left out: {failed}", flush=True)
+            for unused in reader:
+                unused.result().dismiss()
+            return None
+        finally:
+            for made in (wav, wav.with_suffix(".json")):  # as long as the recording, and made again in a second
+                made.unlink(missing_ok=True)
+        said = json.loads(said_file.read_text())
+        if said["trained"] != bodhan.trained_files(codes):
+            print("this folder keeps an earlier reading, made with other trained files than those in place now: a new --out folder reads the recording again", flush=True)
+        if said["failed"]:
+            print(f"people's own tracks left out: {said['failed']}", flush=True)
+            return None
+        words = tracks.woven(said["rows"], said["texts"], heard)
+        for w in words:  # who else talks then
+            now = diar["probs"][int(w["start"] / stride):max(int(w["start"] / stride) + 1, int(w["end"] / stride))]
+            w["overlap"] = bool(len(now) and ((now.mean(0) > 0.5).sum() >= 2))
+        return words, tracks.blocks(words, cuts, activity, stride), {"bodhan": {"words": words}, "sravaani": {"words": heard, "witness": True}}, said["trained"]
+
+    by_bodhan, by_track = {}, None
+    if light and diar:
+        by_track = each_alone(apart.result())
+    found = found.result()
+    if by_track:
+        words, blocks, timed, trained = by_track
+        by_bodhan = {"trained": trained}
+        return finish(words, blocks, timed, [], translated() if args.english else None)
+    if light:
+        print("read as one room, without the main engine (--full adds it)", flush=True)
+        quick = True
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:  # all have left memory before the main engine (20 GB) loads
         alone = pool.submit(untimed, []) if len(bodhan_codes) == 1 else None
         native = opinion()
         # Bodhan takes one language per window: it is told where SraVaani heard the talk change between the two it writes
         runs = script_runs(native) if len(bodhan_codes) > 1 else []
         runs = runs if len({code for _, code in runs}) > 1 and all(code in bodhan_codes for _, code in runs) else []
-        by_bodhan, found = alone.result() if alone else untimed(runs), found.result()
+        by_bodhan = alone.result() if alone else untimed(runs)
     written_by_bodhan = by_bodhan["words"]
-    at_once = said_at_once(apart.result(), by_bodhan.get("apart", []))
+    at_once = said_at_once(apart.result() if bodhan_codes else [], by_bodhan.get("apart", []))
     helpers = {}
     if native:
         helpers["sravaani"] = {"words": native, "spans": [[0.0, duration]], "witness": True, "writes": SRAVAANI_WRITES}
@@ -524,9 +628,10 @@ def transcribe(args) -> Path:
                              "writes": bodhan.BODHAN_WRITES}
     if by_bodhan["second"]:
         helpers["bodhan 2"] = {"words": by_bodhan["second"], "spans": [[0.0, duration]], "witness": True, "untimed": True, "second": True}
-    share = lambda words: sum(script_of(w["text"]) in INDIC_SCRIPTS for w in words) / max(len(words), 1)
     waits = not any(work.glob("decode_*.json"))  # else this run only writes an earlier one's result again, in seconds
-    if waits and written_by_bodhan and share(native) >= ENGLISH_TALK:  # the two alone come within a point of the full vote
+    if light and not helpers:
+        sys.exit("Neither SraVaani nor Bodhan could run (see above). --full reads the recording with the main engine, which needs about 30 GB of free memory")
+    if waits and (light or written_by_bodhan and share(native) >= ENGLISH_TALK):  # the two alone come within a point of the full vote
         first_text = draft(helpers)
         waits = False
         if quick:
@@ -537,6 +642,7 @@ def transcribe(args) -> Path:
     elif quick:
         print("--quick is for Hindi and Telugu talk: this recording gets the full run", flush=True)
         quick = False
+    samples["hp"] = audio.load(audio.prepare(src, work, ["raw", "hp"])["hp"])
     full(0)
     if noisy:
         samples["dn"] = audio.load(work / "dn.wav")
@@ -595,18 +701,7 @@ def transcribe(args) -> Path:
         speakers.assign(words, diar)
     words = pipeline.spelled(voices.woven(words, at_once), by_bodhan.get("spelling", []))
 
-    if args.english:
-        cache = work / "english.json"
-        if not cache.exists():
-            state["engine"] = state["engine"] or Nemotron()
-            rows = []
-            for a, b in pipeline.plan_windows(duration):
-                text = state["engine"].transcribe(samples["raw"][int(a * audio.SR):int(b * audio.SR)], TRANSLATE, timestamps=False)["text"]
-                rows.append({"start": a, "end": b, "text": text})
-            cache.write_text(json.dumps(rows, ensure_ascii=False))
-        english = json.loads(cache.read_text())
-
-    return finish(words, blocks, timed, todo)
+    return finish(words, blocks, timed, todo, translated() if args.english else None)
 
 
 def seconds(stamp: str) -> float:
@@ -642,7 +737,10 @@ def focus(args) -> Path:
     duration = doc["receipt"]["seconds"]
     if not 0 <= start < end <= duration + 1:
         sys.exit(f"{args.span} is not inside the recording, which is {clock(duration)} long")
-    samples = {path.stem: audio.load(path) for path in sorted((out / "work").glob("*.wav"))}
+    raw, hp = out / "work" / "raw.wav", out / "work" / "hp.wav"
+    if not hp.exists():  # the light way does without it
+        audio.write(audio.decode(raw, audio.FILTERS["hp"]), hp)
+    samples = {path.stem: audio.load(path) for path in (raw.with_name("dn.wav"), hp, raw) if path.exists()}
     prompt, engine, reads = prompt_for(doc["receipt"]["languages"], doc["receipt"].get("terms")), Nemotron(), {}
     for variant, a in focus_plans(start, sorted(samples), args.decodes):
         lead = [w for w in doc["words"] if a - pipeline.LEAD <= w["start"] < a]
@@ -664,33 +762,100 @@ def focus(args) -> Path:
     return path
 
 
+@contextlib.contextmanager
+def alone():
+    """One run at a time on this Mac: the next one waits here until the one before it is done or gone."""
+    ONE_AT_A_TIME.parent.mkdir(parents=True, exist_ok=True)
+    with ONE_AT_A_TIME.open("w") as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another recording is being transcribed: this one waits for its turn", flush=True)
+            fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+
+
+def recordings(given: list[str]) -> list[Path]:
+    """The files to transcribe: those named, and of a folder every recording in it that has no finished transcript yet."""
+    out = []
+    for path in (Path(name).expanduser() for name in given):
+        inside = sorted(x for x in path.iterdir() if x.suffix.lower() in RECORDINGS and not x.name.startswith(".")) if path.is_dir() else [path]
+        out += [x for x in inside if not path.is_dir() or not (x.parent / f"{x.stem}.mixscribe" / "transcript.json").exists()]
+    return list(dict.fromkeys(out))
+
+
+def transcribe_all(args) -> None:
+    """transcribe() for one file after the other. One that fails does not keep the others from their turn."""
+    files, failed = recordings(args.file), []
+    if not files:
+        if args.open:
+            finder.tell("Nothing to transcribe", "Every recording there has its transcript.")
+        sys.exit("nothing to do: every recording there has its transcript")
+    if len(files) > 1 and (args.out or args.names):
+        sys.exit("--out and --names are for one recording at a time")
+    for n, file in enumerate(files, 1):
+        if len(files) > 1:
+            print(f"\n{n} of {len(files)}: {file.name}", flush=True)
+        if args.open:
+            finder.tell("Transcribing", file.name if len(files) == 1 else f"{file.name} ({n} of {len(files)})")
+        named = args.names and (Path(args.out or file.parent / f"{file.stem}.mixscribe").expanduser() / "transcript.json").exists()
+        try:
+            with contextlib.nullcontext() if named else alone():  # naming the speakers of a finished transcript runs no model
+                out = transcribe(argparse.Namespace(**{**vars(args), "file": str(file)}))
+        except (Exception, SystemExit) as error:
+            if args.open:
+                finder.tell("Not transcribed", f"{file.name}: {error}"[:200])
+            if len(files) == 1:
+                raise
+            print(f"{file.name} left out: {error}", flush=True)
+            failed.append(file.name)
+            continue
+        if args.open:
+            finder.tell("Transcript ready", file.name)
+            subprocess.run(["/usr/bin/open", str(out / "transcript.html")])
+    if failed:
+        sys.exit(f"without a transcript: {', '.join(failed)}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="mixscribe", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("transcribe", help="transcribe one recording (the default: `mixscribe call.m4a`)")
-    t.add_argument("file")
+    t = sub.add_parser("transcribe", help="transcribe recordings (the default: `mixscribe call.m4a`)")
+    t.add_argument("file", nargs="+", help="recordings, or folders of them")
+    t.add_argument("--open", action="store_true", help="open each finished page and show a notification")
     t.add_argument("--out", help="output folder (default: <file>.mixscribe next to the recording)")
     t.add_argument("--languages", help="languages that may be spoken, comma separated (default: any mix of hindi, telugu and english, or another language when that is what is heard)")
-    t.add_argument("--terms", help="names and jargon to bias toward, comma separated")
+    t.add_argument("--terms", help="names and jargon to expect, comma separated; those that come up in every recording go into ~/.config/mixscribe/names.txt, one a line")
     t.add_argument("--names", help='speaker names once you know them, e.g. "0=Asha,1=Me"; re-running is instant')
-    t.add_argument("--english", action="store_true", help="also write a machine English translation")
+    t.add_argument("--english", action="store_true", help="also write a machine English translation (loads the 30B model)")
     t.add_argument("--no-speakers", action="store_true", help="skip speaker labels")
-    t.add_argument("--quick", action="store_true", help="Hindi and Telugu talk only: stop at the text of the smaller engines, without the 22 GB main one "
-                   "(under half the memory and time, a little less exact; run again without it for the full text)")
+    how = t.add_mutually_exclusive_group()
+    how.add_argument("--full", action="store_true", help="vote over the whole room with the 30B model as well (up to 32 GB of memory, a third of the recording's length)")
+    how.add_argument("--quick", action="store_true", help="where our trained files are not in place: stop at the text of the smaller engines, without the "
+                     "30B model (Hindi and Telugu talk only; a little less exact)")
     f = sub.add_parser("focus", help="decode one passage several more times and show where the decodes agree")
     f.add_argument("folder", help="output folder of an earlier run")
     f.add_argument("span", help="mm:ss-mm:ss")
     f.add_argument("--decodes", type=int, default=8)
+    sub.add_parser("finder", help='put "Transcribe" into the right-click menu of Finder')
     sub.add_parser("selfcheck", help="run the built-in checks (no model needed)")
     argv = sys.argv[1:]
-    if argv and argv[0] not in ("transcribe", "focus", "selfcheck", "-h", "--help"):
+    if argv and argv[0] not in ("transcribe", "focus", "finder", "selfcheck", "-h", "--help"):
         argv = ["transcribe"] + argv
     args = parser.parse_args(argv)
     if args.cmd == "selfcheck":
         from .selfcheck import run
         sys.exit(run())
+    if args.cmd == "finder":
+        print(f'right-click a recording in Finder, then Quick Actions, then "{finder.NAME}" ({finder.install()})')
+        return
+    os.setpriority(os.PRIO_PROCESS, 0, max(10, os.getpriority(os.PRIO_PROCESS, 0)))  # what the person at the Mac does goes first
     try:
-        {"transcribe": transcribe, "focus": focus}[args.cmd](args)
+        if args.cmd == "transcribe":
+            transcribe_all(args)
+        else:
+            with alone():
+                focus(args)
     except Exception as error:
         if type(error).__name__ != "LocalEntryNotFoundError" and "LocalEntryNotFoundError" not in str(error):
             raise

@@ -3,7 +3,58 @@
 The [README](../README.md) has the short version. This page holds every step, every number and every known limit.
 Commit ids here and in the experiment log are from the private working copy this repository is published from.
 
-## Every step
+## Two ways to read
+
+| | Person by person | The whole room (`--full`) |
+|---|---|---|
+| When | Hindi, Telugu and English talk, with [our trained files](#our-own-training) in place: the normal way there | `--full`, any other language, or no trained files |
+| Who writes | Bodhan, trained, one reading | a vote of Nemotron 30B, Bodhan and SraVaani |
+| Memory at peak | 6 to 8.5 GB | 26 to 28.5 GB |
+| Words wrong by speaker, 15 calls that chose nothing about this way of reading | **22.6 %** (Telugu 39.5, Hindi 16.0) | 29.8 % (Telugu 51.3, Hindi 21.3) |
+
+**Person by person** (28 Dec 2026). Steps 1 to 3, the sounds and the feelings are the same as below. Then every person's talk is cut out of the
+recording by the speaker marks; where two talk at once, the clip comes from the voice splitter. SraVaani reads each clip for word times
+and changes of language, Bodhan with our training reads each clip once,
+weighing five possible texts side by side, and writes the text. The words go back to their place in time, turn by turn.
+What Bodhan wrote three times in a row it cannot write once more: people's own tracks hold much hesitation, and it could repeat a dot or a
+word without end. If a track cannot be read, the draft of the whole room (step 4) is the result, still without the 30B model.
+
+On the two read-speech test files that mix the three languages (used for tuning; word error Hindi-Eng / Telugu-Eng / all), light mode with our training -> person
+by person: clean 9.7 / 22.5 / 14.8 -> 8.3 / 20.7 / 13.2, noisy 15.9 / 28.7 / 21.0 -> 12.6 / 26.7 / 18.2. 25 minutes took 170 and 177 seconds and 8 GB. The same day Bodhan and the feelings model moved from torch
+to MLX: 65 and 84 seconds, 6.6 GB, word error 8.3 / 20.6 / 13.1 and 12.6 / 26.5 / 18.1. Torch builds a new program for the graphics chip for every new length of clip, MLX does not.
+
+Evening of 28 Dec, old and new one after the other on a busy Mac, the text as good as before (at most 0.1 apart on the read-speech files):
+
+| Recording | Before | Now | Memory before | Memory now |
+|---|---|---|---|---|
+| 73 seconds, a call | 19 s | 15 s | 5.7 GB | 4.5 GB |
+| 25 minutes, clean | 83 s | 58 s | 7.4 GB | 7.1 GB |
+| 25 minutes, noisy | 94 s | 65 s | 6.6 GB | 7.5 GB |
+| 32 minutes, a meeting with 10 minutes of talk at once | 255 s | 177 s | 6.6 GB | 7.7 GB |
+
+Morning of 29 Dec, again old and new on a busy Mac:
+
+| Recording | Before | Now | Memory before | Memory now | Word error before | now |
+|---|---|---|---|---|---|---|
+| 67 seconds, a call | 33 s | 16 to 18 s | 5.3 GB | 6.5 GB | | |
+| 25 minutes, clean | 65 s | 34 s | 7.4 GB | 7.9 GB | 13.2 | 13.1 |
+| 25 minutes, noisy | 76 s | 52 s | 7.5 GB | 8.0 GB | 18.1 | 17.9 |
+| 32 minutes, a meeting with 10 minutes of talk at once | 161 s | 102 s | 7.8 GB | 8.3 GB | | |
+
+On the 28 tuning calls named below, words wrong by speaker went from 37.34 to 37.21 (Telugu) and from 21.84 to 21.94 (Hindi): no change that means anything. What saves the time: every engine loads while
+the one before it is at work (`child.Helper`); SraVaani's writing half and the sounds model run without torch, many clips side by side; Bodhan's trained files are read in 0.4 s
+instead of 4; Core names a clip's language from 8 seconds of it; the splitter works in half precision with its attention weights computed once.
+
+The 15 calls are tuning recordings of Indic DiarBench, each read by a trained copy that never heard it; the rule for passing was fixed
+before the first score. The change is -7.2 points (95 % interval -11.2 to -3.7), better in 13 of 15. The same 15 calls had helped to choose the training recipe,
+which both columns use. It was not measured on held-out calls: all looks at those are used up.
+
+Two steps came after that check: five texts side by side for both languages, and for Telugu the average of three trained copies in one file. They were chosen on the
+other 28 tuning calls (14 each), read by copies that never heard them: words wrong by speaker, vote 46.1 / 28.3 (Telugu / Hindi), the version of the
+check 38.5 / 22.5, now 37.4 / 21.8. No unused recordings were left to confirm these two steps. On the read-speech files they changed nothing for sure
+(+0.3 points, 95 % interval -0.2 to +0.8): numbers come out as words a little more often, which counts as an error there.
+
+## Every step of the whole room
 
 1. **Audio**: any format ffmpeg reads; quiet recordings are lifted to a working level (a file 35 dB down scored as
    well as the normal one). In a noisy room (speech less than 20 dB over the noise floor) a filtered copy
@@ -30,7 +81,7 @@ Commit ids here and in the experiment log are from the private working copy this
    - **English in English letters.** Where our own trained file is in place ([below](#our-own-training)), Bodhan Core reads the Hindi windows a
      second time with it, and English words of the finished text take their spelling from that reading.
    When SraVaani and Bodhan are done, their vote is written as a **draft** (`transcript.html` and `transcript.md`, marked as a
-   draft). `--quick` stops there: no 30B model, so far less memory and time.
+   draft). `--quick` stops there: no 30B model, so far less memory and time. It is for a Mac without the trained files.
 5. **One full decode** by NVIDIA Nemotron-3.5-Transcribe 30B (official NVFP4 weights, run with mlx-audio); in a noisy room a
    second one, on a high-passed copy of the audio with another chunk length. The model's own small draft head proposes four words
    ahead and the model checks them in one step, which is faster and keeps the big model's choice of word. When Bodhan does not write every Indian
@@ -140,6 +191,15 @@ can stand twice; the second reading is marked as a guess.
 not merge, and `focus` decodes from an earlier run do not vote in a later one, so the transcript can print a
 minority reading. Before quoting a word the decodes split on, run `focus` on that passage.
 
+## Names and jargon
+
+`--terms` and `~/.config/mixscribe/names.txt` (one a line) tell the reader of people's own tracks what to expect. The list is a tree of word pieces: a text
+that spells a listed name gets a small push with every piece, and loses all of it when the word turns out to be another one (method:
+[whisper-ctc-trie-biasing](https://github.com/hannan72/whisper-ctc-trie-biasing), MIT). Measured on the 28 tuning calls with lists of 100 names, a call's own names
+among names from other calls; the strength was chosen on the same calls: Telugu 212 of 334 spoken names written right without the list, 273 with it, and about 11 more
+that nobody said; Hindi 24 and 27 of 64, none that nobody said. All words by speaker: Telugu 37.34 -> 37.06, Hindi 21.84 -> 21.89 % wrong. The way with the 30B
+model takes only `--terms`, in its prompt.
+
 ## Our own training
 
 Bodhan's licence allows fine-tuning, so on 26 and 27 Dec 2026 we trained small add-ons (LoRA, rank 32, attention and feed-forward
@@ -150,7 +210,7 @@ uses them when they lie in `~/.cache/mixscribe/tuned/` and works without them; t
 | File | What it does |
 |---|---|
 | `hi-spelling.pt` | Core reads the Hindi windows once more. Only one thing is taken from that reading: English words in English letters ("that" where the released model writes "दैट"). |
-| `te.pt` | Flex reads Telugu with it in place of the released weights. |
+| `te.pt` | Flex reads Telugu with it in place of the released weights. Since 28 Dec 2026 the average of three copies trained alike from other seeds (rank 96). |
 
 One look at the held-out calls, with the pass rule fixed before it; both sides use the same saved readings of all other engines (word
 error, 95% interval of the change with whole recordings redrawn):
@@ -188,14 +248,15 @@ words, and every step here counts words.
 ## Setup, memory and time
 
 Bodhan's two models are gated: accept their terms once at huggingface.co/bodhan-ai/indic-transcribe-core and
-huggingface.co/bodhan-ai/indic-transcribe-flex with the account your Hugging Face token belongs to. Its first run makes it a Python environment of its own in
-`~/.cache/mixscribe-ext/bodhan-venv` (torch 2.11, transformers 4.57; under transformers 5 its output is garbage). If
-it cannot run, mixscribe says why and goes on without it.
+huggingface.co/bodhan-ai/indic-transcribe-flex with the account your Hugging Face token belongs to. If
+it cannot run, mixscribe says why and goes on without it. It runs on MLX here (`bodhan_mlx.py`), held number for number against the
+released torch code by `eval-scripts/bodhan_mlx_check.py`; only that check and the training scripts still need the torch environment
+`eval-scripts/bodhan_torch.py` makes (`~/.cache/mixscribe-ext/bodhan-venv`, about 1 GB).
 
 After that the models are read from the local Hugging Face cache and the network is not used. Two small models
 are fetched only when a recording needs them (0.2 GB each): the noise filter for a noisy one, the voice splitter for one in which people
 talk at once. Run the first of each with `HF_HUB_OFFLINE=0` in front too. `requirements.lock.txt` lists the exact package
-versions the numbers here were measured with. Install from it: with torch 2.16 SraVaani cannot run.
+versions the numbers here were measured with. Install from it. Since 29 Dec 2026 nothing in the app itself runs on torch.
 
 Apple Silicon with 64 GB of memory: a run peaks at 26 to 28.5 GB, counting the engines that run as processes of their
 own (eighteen whole runs, 3 seconds to 2 hours 9 minutes, in six languages; the version before this one peaked at 44 GB).
@@ -244,9 +305,9 @@ No audio is in this repository.
 ## Files
 
 - `mixscribe/`: `cli.py` (the command and the auto-scaling loop), `pipeline.py` (decoding plans, retiming, the vote),
-  `engines.py`, `bodhan.py` (Bodhan in its own environment), `child.py` (child engines end with the run), `audio.py`, `denoise.py` (MossFormer2 copy for noisy rooms), `voices.py` (two people at once), `speakers.py`, `sounds.py`
+  `engines.py`, `bodhan.py` and `bodhan_mlx.py` (Bodhan), `child.py` (child engines end with the run), `audio.py`, `denoise.py` (MossFormer2 copy for noisy rooms), `voices.py` (two people at once), `speakers.py`, `sounds.py`
   (sounds that are not words), `feelings.py` (how a speaker sounds), `text.py`,
-  `page.py` and `page.html` (the page), `selfcheck.py`.
+  `page.py` and `page.html` (the page), `finder.py` (the right-click entry), `selfcheck.py`.
 - `eval-data/`: the test clips and their reference texts. `eval-scripts/`: the scorers and experiments
   (`truth.py`, `rebuild.py` to recombine cached decodes, `build_long.py` to rebuild the test files).
 - `eval-data/screen/LOG.md`: the experiment log, with everything that was tried and dropped.

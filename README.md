@@ -52,6 +52,10 @@ flowchart TD
 4. **Finish.** Talk that one reading skipped is taken from another and marked as a guess. WavLM guesses how each speaker
    sounds. What nobody could write is listed in the receipt (`transcript.json`), so nothing goes missing in silence.
 
+**With our own trained files there is a lighter way, and it is the normal one:** every person's talk is cut out and read by itself by Bodhan, without
+the 30B model. On 15 calls kept for this check 22.6% of the words were wrong or under the wrong speaker, against 29.8% for the vote above, with 5 to 8 GB of memory instead of 28. The
+files are not part of this repository, so a fresh install votes as drawn. 25 minutes of talk take about half a minute, more where people often talk at once.
+
 Every step in full: [docs/DETAILS.md](docs/DETAILS.md).
 
 ## How good it is
@@ -102,12 +106,22 @@ Before the first run, accept the terms of Bodhan's two models with that account:
 
 ## Use
 
+**Names:** put the people, companies and products you talk about into `~/.config/mixscribe/names.txt`, one a line. With the trained files
+in place they are expected in every recording: on 14 Telugu calls 82% of the listed names came out right instead of 63%, on 14 Hindi calls
+42% instead of 38%. The price is a wrong one now and then, so list what you really talk about.
+
+**Without a terminal:** run `mixscribe finder` once. From then on, right-click a recording, a video or a folder in Finder and choose
+Quick Actions, Transcribe. The page opens by itself when it is ready.
+
 ```bash
+mixscribe monday.m4a tuesday.m4a Calls/        # several, one after the other; of a folder, all that are not done yet
+mixscribe call.m4a --open                      # opens the page when it is ready
 mixscribe call.m4a --names "0=Asha,1=Me"       # name the speakers later
 mixscribe call.m4a --terms "Kubernetes,Priya"  # names and jargon to expect
 mixscribe call.m4a --languages tamil,english   # see docs/DETAILS.md
 mixscribe call.m4a --english                   # adds an English translation
 mixscribe call.m4a --quick                     # no 30B model: 25 min of talk in 2.5 min, 12 GB
+mixscribe call.m4a --full                      # always with the 30B model
 mixscribe focus call.mixscribe 05:10-05:50     # 8 more decodes of a passage
 mixscribe selfcheck                            # built-in checks, no model
 ```

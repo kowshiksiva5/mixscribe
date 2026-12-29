@@ -1,8 +1,11 @@
 """Checks that need no model or recording: `mixscribe selfcheck`. Fails loudly if the text, audio or consensus logic breaks."""
+import argparse
 import contextlib
+import fcntl
 import io
 import json
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -13,7 +16,7 @@ from unittest import mock
 
 import numpy as np
 
-from . import bodhan, feelings, page, pipeline, sounds, speakers, voices
+from . import bodhan, bodhan_mlx, child, cli, feelings, finder, page, pipeline, sounds, speakers, tracks, voices
 from .cli import (USUAL, claim, fitting, focus_plans, marked, other_readings, recognised, render_markdown, render_srt, sample_windows, seconds,
                   talk_windows, unexpected, with_sounds)
 from .engines import looping_tail, prompt_for, reread_tail
@@ -250,8 +253,8 @@ def run() -> int:
     # Who names the language of a stretch: Core where it is SURE, else SraVaani; stretches that then agree are one again.
     said = [("te", 1.0), ("te", 0.9), ("hi", 0.7), ("te", 0.99)]  # sure of Telugu up to 13 s, unsure after
     at = lambda clip: round((clip.ctypes.data - noise.ctypes.data) / noise.itemsize / SR / 10)
-    with mock.patch.object(bodhan, "heard", lambda core, clips, codes: [said[at(clip)] for clip in clips]):
-        agreed = bodhan.agreed_runs(None, noise, ["hi", "te"], [(0.0, "hi"), (10.0, "hi"), (20.0, "te"), (30.0, "hi")], 30)
+    core = mock.Mock(heard=lambda clips, codes: [said[at(clip)] for clip in clips])
+    agreed = bodhan.agreed_runs(core, noise, ["hi", "te"], [(0.0, "hi"), (10.0, "hi"), (20.0, "te"), (30.0, "hi")], 30)
     assert [code for _, code in agreed] == ["te", "hi", "te"] and all(abs(at - t) < 0.7 for (at, _), t in zip(agreed, (0, 10, 20))), agreed
     assert pipeline.switch_borders([0.0, 30.0, 60.0], [{k: w[k] for k in ("text", "start", "end")} for w in spoken]) == [0.0, 30.0, 60.0]
     # One script, different spelling, is a dispute, not a confirmation: two decodes say CEO, one says CIO.
@@ -531,13 +534,23 @@ def run() -> int:
     assert [w["text"] for w in whole] == [w["text"] for w in heard], len(whole)
 
     # Without the model's answer the feelings step fails cleanly: nothing is kept that a later run would take for one.
-    with tempfile.TemporaryDirectory() as folder, mock.patch.object(bodhan, "python", lambda: "/usr/bin/true"):
+    with tempfile.TemporaryDirectory() as folder, mock.patch.object(child.sys, "executable", "/usr/bin/true"):
         try:
             feelings.judged(Path("x.wav"), [[0.0, 5.0]], Path(folder) / "feelings.json")
         except RuntimeError:
             assert not list(Path(folder).iterdir())
         else:
             raise AssertionError("a feelings step without an answer went unnoticed")
+    # An engine that ends without an answer has failed; one that is not needed after all is gone at once.
+    try:
+        child.Helper("child").tell(["anything"]).answer()
+    except RuntimeError as why:
+        assert str(why).startswith("it stopped (exit 0)")
+    else:
+        raise AssertionError("an engine without an answer went unnoticed")
+    spare = child.Helper("child")
+    spare.dismiss()
+    assert spare.process.returncode is not None
     # A sound goes to the voice heard in it, not to the nearest speaker; between two speakers it is nobody's.
     diar = {"stride": 0.5, "probs": np.array([[0.9, 0.0]] * 4 + [[0.0, 0.9]] * 2 + [[0.0, 0.0]] * 4)}
     assert [speakers.voice_at(diar, *x) for x in ((0.0, 1.0), (2.0, 2.4), (3.5, 4.5), (9.0, 9.5))] == [0, 1, None, None]
@@ -594,6 +607,53 @@ def run() -> int:
     # A recording 40 dB too quiet comes out of the audio step at the standard level, in every variant (needs ffmpeg).
     import soundfile as sf
     from . import audio
+    # Every person's own track: each clip holds one person, no clip two languages, none is longer than Bodhan can read, and the
+    # split voice stands where two talk at once.
+    room = np.zeros(60 * audio.SR, np.float32) + 0.1
+    talk = np.zeros((6000, 2))
+    talk[100:4500, 0] = talk[2000:2300, 1] = talk[5000:5600, 1] = 1  # 0 talks for 44 s, 1 into it and then alone
+    talk[5700:5710, 0] = 1  # a tenth of a second: dropped
+    voice = {"from": 20.0 - voices.PAD, "at": 0.0, "to": 3.0 + 2 * voices.PAD, "speaker": 0}
+    other = {**voice, "at": voice["to"] + 1, "to": 2 * voice["to"] + 1, "speaker": 1}
+    both = np.concatenate([np.full(int(6 * audio.SR), 0.5, np.float32), np.zeros(audio.SR, np.float32), np.full(int(6 * audio.SR), -0.5, np.float32)])
+    clips, rows = tracks.cut(room, talk, 0.01, [voice, other], both)
+    assert [row["speaker"] for row in rows] == [0, 0, 1] and all(len(clip) <= (tracks.LONGEST + tracks.GAP) * audio.SR + 1 for clip in clips)
+    assert abs(sum(map(len, clips)) / audio.SR - (44.4 + 3.4 + 6.4 + 2 * tracks.GAP)) < 0.01
+    first, reply = np.concatenate(clips[:2]), clips[2]
+    assert abs((first > 0.4).mean() * len(first) / audio.SR - 3) < 0.05 and abs((reply < -0.4).mean() * len(reply) / audio.SR - 3) < 0.05 and first.min() == 0
+    change = {0: [(0.0, "hi"), (30.0, "te")], 1: [(0.0, "te")]}
+    _, rows = tracks.cut(room, talk, 0.01, [voice, other], both, change)
+    assert [(row["speaker"], row["told"]) for row in rows] == [(0, "hi")] * (len(rows) - 2) + [(0, "te"), (1, "te")]
+    assert all(b <= 30 or row["told"] == "te" for row in rows if row["speaker"] == 0 for _, a, b in row["pieces"])
+    # SraVaani's words of a clip go back to where they were said; Bodhan's take those times, the others stand between them.
+    pieces = [(0.0, 10.0, 12.0), (2.35, 20.0, 22.0)]
+    heard = tracks.placed([{"speaker": 1, "pieces": pieces, "at": 0.0, "to": 4.35}, {"speaker": 0, "pieces": [(0.0, 11.0, 12.0)], "at": 4.35, "to": 5.35}],
+                          [{"text": "मीटिंग", "start": 0.5, "end": 0.9}, {"text": "कल", "start": 2.45, "end": 2.8}, {"text": "हाँ", "start": 4.45, "end": 4.7}])
+    assert [(w["text"], w["start"], w["speaker"]) for w in heard] == [("मीटिंग", 10.5, 1), ("हाँ", 11.1, 0), ("कल", 20.1, 1)]
+    words = tracks.timed("meeting तो कल है", [w for w in heard if w["speaker"] == 1], pieces)
+    assert [w["support"] for w in words] == [1, 0, 1, 0] and words[0]["start"] == 10.0 and words[2]["start"] == 20.1 and 10.0 < words[1]["start"] < 20.1
+    assert all(a["start"] <= b["start"] and a["start"] <= a["end"] for a, b in zip(words, words[1:])) and tracks.timed("", heard, pieces) == []
+    assert [w["text"] for w in tracks.timed("अ......कुछ ..... है....", [], pieces)] == ["अ...", "कुछ", "है..."]
+    for seen, out in (([1, 5, 5], []), ([5, 5, 5], [5]), ([1, 2, 3, 2, 3, 2, 3], [2]), ([1, 2, 1, 2, 1], [])):  # what came three times in a row does not come again
+        assert bodhan_mlx.barred(seen, 3) == set(out)
+    # "Ra m", "Ra m ya", "Ta mil" and "Ta mil Na du" are names: lifted when written out, not when another word comes of it, twice at most.
+    expected = bodhan_mlx.Names([[0, 1], [0, 1, 2], [3, 4], [3, 4, 5, 6]], np.array([True, False, False, True, False, True, False]), 1.0)
+    for said, lifted in (([0, 1, 5], 2), ([0, 1, 2, 3], 4), ([0, 2], 0), ([0, 1, 4], 0), ([3, 4, 5, 6, 0], 5), ([3, 4, 5, 0], 3), ([0, 1] * 3 + [5], 4)):
+        place, total = expected.start, 0.0
+        for token in said:
+            place, more = expected.step(place, token)
+            total += more
+        assert total == lifted, (said, total, lifted)
+    # The sentence of one stays whole when the other says yes into it, and nobody's words are lost.
+    rows = [{"speaker": 0, "pieces": [(0.0, 0.0, 2.0)]}, {"speaker": 1, "pieces": [(0.0, 1.0, 1.5)]}, {"speaker": 0, "pieces": [(0.0, 9.0, 10.0)]}]
+    assert [(w["text"], w["speaker"]) for w in tracks.woven(rows, ["a b c d", "yes", "later"], [])] == [("a", 0), ("b", 0), ("c", 0), ("d", 0), ("yes", 1), ("later", 0)]
+    say = lambda text, person: [{"text": w, "start": float(n), "end": n + 0.5, "speaker": person} for n, w in enumerate(text.split())]
+    assert tracks.languages(say("बात नहीं हुई है", 0) + say("ఇది మన ఇల్లు కదా", 1), ["te", "hi"]) == {0: [(0.0, "hi")], 1: [(0.0, "te")]}
+    assert tracks.languages(say("बात नहीं हुई है", 0) + say("yes okay fine", 1), ["te", "hi"]) == {0: [(0.0, "hi")], 1: []}
+    # What the page needs to know of such a transcript.
+    said = [{"start": float(n), "support": n % 2} for n in range(10)]
+    assert tracks.blocks(said, [0.0, 10.0, 20.0], np.ones(2000, bool), 0.01)[0] == {"start": 0.0, "end": 10.0, "speech": 10.0, "pass": "tracks", "agreement": 0.5,
+                                                                                      "confirmed": 0.5, "words": 10, "voters": 2}
     with tempfile.TemporaryDirectory() as folder:
         rng = np.random.default_rng(0)
         quiet = Path(folder) / "quiet.wav"
@@ -601,6 +661,9 @@ def run() -> int:
         wavs = audio.prepare(quiet, Path(folder) / "work", ["raw", "hp"])
         assert abs(audio.level_report(audio.load(wavs["raw"]))["speech_db"] - audio.SPEECH_LEVEL_DB) < 1
         assert audio.level_report(audio.load(wavs["hp"]))["speech_db"] > -30 and 35 < float((Path(folder) / "work" / "gain_db.txt").read_text()) < 45
+        # The clips come back from their file as they went in.
+        rows = tracks.write(clips, [{"speaker": 0, "pieces": []} for _ in clips], Path(folder) / "tracks.wav")
+        assert [len(c) for c in tracks.read(Path(folder) / "tracks.wav")] == [len(c) for c in clips] and rows[0]["at"] == 0 and rows[1]["at"] == rows[0]["to"]
         # A work folder belongs to one recording: the same one is taken up again, other settings drop the decodes,
         # another recording is refused.
         work = Path(folder) / "work"
@@ -617,5 +680,40 @@ def run() -> int:
             raise AssertionError("another recording was let into the work folder")
         except SystemExit as refused:
             assert "another recording" in str(refused)
+        # Of a folder every recording without a finished transcript is taken, a file named twice once; one that fails leaves the others their turn.
+        calls = Path(folder) / "calls"
+        for made in ("a.m4a", "b.MP4", "c.wav", "notes.txt", ".d.m4a", "c.mixscribe/transcript.json"):
+            (calls / made).parent.mkdir(parents=True, exist_ok=True)
+            (calls / made).touch()
+        assert [x.name for x in cli.recordings([str(calls), str(calls / "a.m4a")])] == ["a.m4a", "b.MP4"] and cli.recordings([str(calls / "c.wav")]) == [calls / "c.wav"]
+        seen = []
+
+        def one(args):
+            seen.append(Path(args.file).name)
+            if seen[-1] == "a.m4a":
+                sys.exit("cannot be read")
+            return calls
+        with mock.patch.object(cli, "transcribe", one), mock.patch.object(cli, "ONE_AT_A_TIME", Path(folder) / "running"), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                cli.transcribe_all(argparse.Namespace(file=[str(calls)], out=None, names=None, open=False))
+                raise AssertionError("a recording without a transcript went unnoticed")
+            except SystemExit as said:
+                assert seen == ["a.m4a", "b.MP4"] and "a.m4a" in str(said) and "b.MP4" not in str(said)
+        with mock.patch.object(cli, "ONE_AT_A_TIME", Path(folder) / "running"):  # a second run waits for the first, also when that one failed
+            for _ in range(2):
+                with contextlib.suppress(ValueError), cli.alone():
+                    with open(Path(folder) / "running") as other:
+                        try:
+                            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            raise AssertionError("two runs at the same time")
+                        except BlockingIOError:
+                            pass
+                    raise ValueError
+        with mock.patch.object(finder, "MENU", Path(folder) / "Transcribe.workflow"), mock.patch.object(finder.subprocess, "run"):
+            made = finder.install() / "Contents"
+        flow = plistlib.loads((made / "document.wflow").read_bytes())
+        script = flow["actions"][0]["action"]["ActionParameters"]["COMMAND_STRING"]
+        assert plistlib.loads((made / "Info.plist").read_bytes())["NSServices"][0]["NSMenuItem"]["default"] == "Transcribe"
+        assert subprocess.run(["/bin/zsh", "-n", "-c", script]).returncode == 0 and '--open -- "$@"' in script
     print("selfcheck ok")
     return 0

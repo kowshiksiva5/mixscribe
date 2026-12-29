@@ -1,5 +1,5 @@
-"""Speech engines. Lead: NVIDIA Nemotron-3.5-Transcribe (MLX, official NVFP4 weights). Witnesses: a Whisper, tuned for Hindi
-where it fits, and SraVaani 1.5 (Indic scripts with English in Latin letters)."""
+"""Speech engines. Lead: NVIDIA Nemotron-3.5-Transcribe (MLX, official NVFP4 weights). Witness: a Whisper, tuned for Hindi
+where it fits. SraVaani, the other witness, is in sravaani.py."""
 import concurrent.futures
 import json
 import subprocess
@@ -9,20 +9,15 @@ from pathlib import Path
 import numpy as np
 
 from .audio import SR, quiet_cuts
+from .child import Helper
 from .text import collapse_loops, loop_share
 
 NEMOTRON = "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4"
 WHISPER = "mlx-community/whisper-large-v3-mlx"
 HINGLISH = "Oriserve/Whisper-Hindi2Hinglish-Apex"
-SRAVAANI = "ARTPARK-IISc/SraVaani-1.5"
-SRAVAANI_REVISION = "5b421b22c0476987a216619b3705981d294826ad"  # its own Python code runs: pinned to the revision read on 18 Dec 2026
 # Scripts SraVaani writes (others only vote): Telugu, where it beat the Nemotron run on the tuning file by far (skeleton
 # Telugu-English WER 29.1 vs 53.1 clean, 32.4 vs 63.3 noisy); Hindi stays with Nemotron (15.7 / 26.3 vs 16.1 / 20.0).
 SRAVAANI_WRITES = ("te",)
-# Penalty on its "say nothing" choice: on fast conversation it drops words (DiarBench tuning, first 5 min of telugu_057,
-# hindi_047, hindi_076: pooled strict CER 53.7 at 0, 49.9 at 1, 47.9 at 2, 47.4 at 3; words kept 52% -> 64% at 2).
-SRAVAANI_BLANK_PENALTY = 2.0
-SRAVAANI_WINDOW = 15.0  # longer windows that hold both Hindi and Telugu came out in the wrong script (screening log #1)
 DRAFTS = 4  # words Nemotron's small draft head guesses ahead; the big model checks each, so the text stays its own
 NOT_SPEECH = {"", "nan"}  # the Hindi-tuned model writes the literal word "nan" where it hears only noise
 SCRIPTS = {"hindi": "Devanagari", "marathi": "Devanagari", "telugu": "Telugu script", "tamil": "Tamil script",
@@ -189,20 +184,20 @@ def second_opinion(model_id: str, language: str, wav: Path, windows: list[tuple[
     return json.loads(done.stdout.splitlines()[-1])
 
 
-def language_shares(wav: Path, windows: list[tuple[float, float]]) -> dict[str, float]:
+def language_shares(wav: Path, windows: list[tuple[float, float]], helper: Helper | None = None) -> dict[str, float]:
     """How likely plain Whisper finds each language ({'es': 0.97, ...}), averaged over windows of at most 30 s, from a
-    process of its own."""
-    done = subprocess.run([sys.executable, "-m", "mixscribe.engines", "languages", str(wav), json.dumps(windows)], capture_output=True, text=True)
-    if done.returncode:
-        raise RuntimeError(f"language check stopped (exit {done.returncode}): {done.stderr.strip()[-600:]}")
-    return json.loads(done.stdout.splitlines()[-1])
+    process of its own (`helper`, when it was started early)."""
+    return (helper or Helper("engines", "languages")).tell([str(wav), windows]).answer()
 
 
-def _language_shares(audio: np.ndarray, windows: list[tuple[float, float]]) -> dict[str, float]:
+def _language_shares(asked) -> dict[str, float]:
+    """`asked` gives the sound and the windows once the model is there."""
     import mlx.core as mx
     from mlx_whisper.audio import N_FRAMES, N_SAMPLES, log_mel_spectrogram, pad_or_trim
     from mlx_whisper.load_models import load_model
+    mx.set_cache_limit(1 << 28)
     model, total = load_model(WHISPER, dtype=mx.float16), {}
+    audio, windows = asked()
     for a, b in windows:
         mel = log_mel_spectrogram(audio[int(a * SR):int(b * SR)], n_mels=model.dims.n_mels, padding=N_SAMPLES)
         for code, share in model.detect_language(pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16))[1].items():
@@ -210,99 +205,18 @@ def _language_shares(audio: np.ndarray, windows: list[tuple[float, float]]) -> d
     return {code: round(share, 3) for code, share in sorted(total.items(), key=lambda x: -x[1])[:8]}
 
 
-def _sravaani_decode(model, enc, frames: int, bias_at) -> tuple[list[int], list[int]]:
-    """One greedy decode of a window's encoder output: SraVaani's own `_greedy_one` (pinned revision) with the token
-    bias picked per encoder frame, `bias_at(frame)`, so each language run of a window keeps its own script."""
-    import torch
-    cfg, dev = model.config, model._anchor.device
-    nd, blank, durs = cfg.num_durations, cfg.blank_id, cfg.durations
-    h = torch.zeros(cfg.pred_rnn_layers, 1, cfg.pred_hidden, device=dev, dtype=model._io_dtype)
-    c = torch.zeros(cfg.pred_rnn_layers, 1, cfg.pred_hidden, device=dev, dtype=model._io_dtype)
-    last, toks, stamps, t = blank, [], [], 0
-    tlen = torch.ones(1, dtype=torch.int32, device=dev)
-    while t < frames:
-        f = enc.narrow(2, t, 1)
-        added, need = 0, True
-        while need and added < cfg.max_symbols:
-            logits, _, h2, c2 = model.decoder_joint(f, torch.tensor([[last]], dtype=torch.int32, device=dev), tlen, h, c)
-            logits = logits[0, 0, 0]
-            k = int((logits[:-nd].float() + bias_at(t)).argmax().item())
-            skip = durs[int(logits[-nd:].argmax().item())]
-            if k != blank:
-                toks.append(k); stamps.append(t); h, c, last = h2, c2, k
-            added += 1; t += skip; need = skip == 0
-        if added == cfg.max_symbols:
-            t += 1
-    return toks, stamps
-
-
-def sravaani_words(audio: np.ndarray, languages: dict[str, str], window: float = SRAVAANI_WINDOW, lock: bool = True,
-                   blank_penalty: float = SRAVAANI_BLANK_PENALTY, cuts: list[tuple[int, int]] = ()) -> list[dict]:
-    """SraVaani's timed words for the whole recording (`languages`: name -> script code of the Indic languages allowed),
-    in windows of at most SRAVAANI_WINDOW seconds cut at pauses, or in `cuts` (first sample, one past the last). With several Indic languages allowed it may write one
-    in the other's letters, so each window is decoded once with all of them and again with each language run (text.
-    script_runs of the first decode) locked to its own script. Both decodes share one encoder pass (89% of the time).
-    Runs on CPU (its fp16 export asks the Mac GPU for float64 and fails there)."""
-    import torch
-    from huggingface_hub import snapshot_download
-    from transformers import AutoModel
-
-    from .text import script_runs
-    cores = torch.get_num_threads()  # the fast ones
-    torch.set_num_threads(1)
-    model = AutoModel.from_pretrained(snapshot_download(SRAVAANI, revision=SRAVAANI_REVISION), trust_remote_code=True).to("cpu").eval()
-    model._ensure_loaded()
-    build_logit_bias = sys.modules[type(model).__module__].build_logit_bias
-    sp, step, sub = model._get_tokenizer(), model._frame_seconds(), int(getattr(model.config, "subsampling_factor", 8))
-    bias = {key: torch.tensor(build_logit_bias(sp, list(key), None, blank_penalty)[0], dtype=torch.float32)
-            for key in [tuple(languages)] + [(name,) for name in languages]}
-    name_of = {code: name for name, code in languages.items()}
-
-    def heard(cut):
-        a, b = cut
-        with torch.no_grad():
-            x = torch.as_tensor(audio[a:b], dtype=torch.float32).reshape(1, -1)
-            feats, length = model.extract_features(x, torch.tensor([x.shape[1]]))
-            out = model.forward(input_features=feats, feature_lengths=length.long())
-            enc, frames, total = out.last_hidden_state, int(out.encoder_lengths[0]), -(-int(length[0]) // sub)
-            union = bias[tuple(languages)]
-            said = model._make_timestamps(sp, *_sravaani_decode(model, enc, frames, lambda t: union), step, total)["word"]
-            runs = script_runs([{"text": w["word"], "start": w["start"], "end": w["end"]} for w in said]) if lock and len(languages) > 1 else []
-            runs = [(int(at / step), bias[(name_of[code],)]) for at, code in runs if code in name_of]
-            if runs:
-                runs[0] = (0, runs[0][1])
-                def bias_at(t, runs=runs):
-                    return next(b for at, b in reversed(runs) if t >= at)
-                said = model._make_timestamps(sp, *_sravaani_decode(model, enc, frames, bias_at), step, total)["word"]
-            return [{"text": w["word"].strip(), "start": round(a / SR + w["start"], 2), "end": round(a / SR + w["end"], 2)}
-                    for w in said if w["word"].strip()]
-
-    with concurrent.futures.ThreadPoolExecutor(cores) as pool:  # a window per core: the same words in a tenth of the time of one window on all cores (25 Dec 2026)
-        return [word for words in pool.map(heard, cuts or quiet_cuts(audio, window, window / 2)) for word in words]
-
-
-def native_opinion(wav: Path, languages: dict[str, str], windows: list[tuple[float, float]] = ()) -> list[dict]:
-    """SraVaani's words for `wav` from a process of its own, as with the Whispers. `languages`: name -> script code
-    of the Indic languages that may be spoken; `windows`: the seconds to read, else all of it in windows cut at pauses."""
-    done = subprocess.run([sys.executable, "-m", "mixscribe.engines", SRAVAANI, json.dumps(languages), str(wav), json.dumps(windows)], capture_output=True, text=True)
-    if done.returncode:
-        raise RuntimeError(f"SraVaani stopped (exit {done.returncode}): {done.stderr.strip()[-600:]}")
-    return json.loads(done.stdout.splitlines()[-1])
-
-
 if __name__ == "__main__":  # python -m mixscribe.engines <model> <language> <wav> <[[start, end], ...]> <quick: 0 or 1>
     from .audio import load
-    from .child import stop_with_parent
+    from .child import order, stop_with_parent
     stop_with_parent()
-    if sys.argv[1] == SRAVAANI:  # python -m mixscribe.engines ARTPARK-IISc/SraVaani-1.5 <{name: script}> <wav> <[[start, end], ...]>
-        print(json.dumps(sravaani_words(load(Path(sys.argv[3])), json.loads(sys.argv[2]),
-                                        cuts=[(int(a * SR), int(b * SR)) for a, b in json.loads(sys.argv[4])]), ensure_ascii=False))
-        sys.exit()
     import mlx.core as mx
     mx.set_cache_limit(WITNESS_CACHE_BYTES)
     mx.random.seed(WITNESS_SEED)
-    if sys.argv[1] == "languages":  # python -m mixscribe.engines languages <wav> <[[start, end], ...]>
-        print(json.dumps(_language_shares(load(Path(sys.argv[2])), json.loads(sys.argv[3]))))
+    if sys.argv[1] == "languages":  # python -m mixscribe.engines languages, then its order: [wav, [[start, end], ...]]
+        def asked():
+            wav, windows = order()
+            return load(Path(wav)), windows
+        print(json.dumps(_language_shares(asked)))
         sys.exit()
     engine, sound = Whisper(sys.argv[1]), load(Path(sys.argv[3]))
     print(json.dumps([engine.transcribe(sound[int(a * SR):int(b * SR)], sys.argv[2], offset=a, quick=sys.argv[5] == "1")["words"]

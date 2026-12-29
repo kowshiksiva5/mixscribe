@@ -32,8 +32,8 @@ def snapshot(repo: str) -> str:
 
 
 def sravaani(audio: np.ndarray, languages: list[str], longest: float, lock: bool = True) -> list[dict]:
-    from mixscribe.engines import sravaani_words
-    return sravaani_words(audio, {name: SCRIPT[name] for name in languages}, window=longest, lock=lock)
+    from mixscribe.sravaani import words
+    return words(audio, {name: SCRIPT[name] for name in languages}, window=longest, lock=lock)
 
 
 def bodhan(audio: np.ndarray, languages: list[str], longest: float) -> list[dict]:

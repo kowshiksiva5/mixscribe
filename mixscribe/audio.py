@@ -86,8 +86,12 @@ def prepare(src: Path, workdir: Path, variants: list[str]) -> dict[str, Path]:
     (workdir / "gain_db.txt").write_text(f"{gain_db:.1f}")
     for name, path in out.items():
         audio = decode(src, f"volume={gain_db:.1f}dB,{FILTERS[name]}") if FILTERS[name] else plain * 10 ** (gain_db / 20)
-        sf.write(str(path), np.clip(audio, -1.0, 1.0), SR, subtype="PCM_16")
+        write(audio, path)
     return out
+
+
+def write(audio: np.ndarray, path: Path) -> None:
+    sf.write(str(path), np.clip(audio, -1.0, 1.0), SR, subtype="PCM_16")
 
 
 def load(path: Path) -> np.ndarray:

@@ -46,3 +46,35 @@ Checked by me since: 2506.03681 (12.3 all, 13.3 random, 12.2 kept) and 2506.1108
 2. Made-up overlaps from public talk, split by our own splitter, before the real calls (mixes.py).
 3. Public talk without text, or badly written: keep only what two different readers agree on, one round.
 4. Joining copies trained with different settings; five beams instead of one.
+
+## Read on 28 Dec 2026 (helpers read the papers; the numbers are theirs unless marked)
+- **Bodhan's own fine-tuning guide** ([AI4Bharat/indic-transcribe-flex-finetune](https://github.com/AI4Bharat/indic-transcribe-flex-finetune), read by me): no setting in it is measured as a gain; training all weights on 38 h of one language made that language 1.8 points worse; the encoder's running averages
+  must stay still (we do that); small adapters at 5e-5 changed nothing in 400 steps. Our recipe gains more than anything they report.
+- **Talk of the same kind beats much ordinary talk.** [2603.06373](https://arxiv.org/abs/2603.06373) (Hindi-English doctor talk): 1,800 h of public Hindi 27.7 -> 26.0, then about 21.5 h of the same kind 25.7 -> 19.6.
+- **Labels two readers agree on, Hindi calls.** [2606.18659](https://arxiv.org/abs/2606.18659): 50 h by hand, then + 550 h by machine (kept under 20 % apart): 23.3 -> 19.7 (NeMo), 19.0 -> 16.6 (their own).
+- **Training on the measure itself.** Attention models: [1712.01818](https://arxiv.org/abs/1712.01818), about 8 % fewer errors (from memory, not opened again). Speech language models: [2509.01939](https://arxiv.org/abs/2509.01939), meetings after ordinary training 19.2 -> 15.6 near, 44.3 -> 32.0 far; [2610.32572](https://arxiv.org/abs/2610.32572): helps with
+  machine labels (17.2 -> 12.2), not with labels by hand (10.3 -> 10.8). Neither is our kind of model.
+- **Rooms, voices, noise, telephone sound** on half of the clips: [Kapture](https://huggingface.co/blog/kapturecx/solving-the-data-problem-for-indic-a-technical-rep) (22 Dec 2026; no measured share of the gain); rooms and noises: [OpenSLR 28](https://www.openslr.org/28/).
+
+## Open parts looked at for every piece of mixscribe (28 Dec 2026, evening)
+Three helpers searched; "card read" = I opened the model card or repo myself. Numbers are the makers' own unless "ours".
+
+| Part | We have | Best found outside | Taken? |
+|---|---|---|---|
+| Names and jargon | nothing in the normal way (`--terms` only reached the 30B model) | word list as a tree in the beam search, [whisper-ctc-trie-biasing](https://github.com/hannan72/whisper-ctc-trie-biasing) (MIT, card read): listed words wrong 7.88 -> 3.18 % on LibriSpeech, other words not worse; the same list as a prompt made it worse | **the method, yes** (`bodhan_mlx.Names`). Ours, 28 tuning calls, lists of 100 names: Telugu names right 212 -> 273 of 334, Hindi 24 -> 27 of 64 |
+| Which language is it | Whisper large-v3 | the same in turbo, half the size | no, ours: Telugu heard first in 0 of 14 Telugu calls (large-v3: 14 of 14); a Kannada sample no longer noticed |
+| | | [indic-spoken-lid-small](https://huggingface.co/altslate/indic-spoken-lid-small) (Apache-2.0, 23 MB, card read), Anuvani-LID (169 MB) | not tried: it runs beside other steps now, so nothing is won by a faster one |
+| Reader, Hindi | our trained Bodhan Core | [Zencastr Nemotron](https://huggingface.co/zencastr/nemotron-3.5-asr-streaming-0.6b-hindi) (Indic Open Model licence, card read): taught by the very model ours is made from; does not say in which letters English comes | no |
+| Reader, Telugu | our trained Bodhan Flex | [Shruti Telugu](https://huggingface.co/udgamlabs/shruti-telugu) (Apache-2.0, 30 MB, card read): 45.4 % wrong on 200 DiarBench clips, writes 53.7 % of the English words in English | no: for a phone it is the one to take |
+| Faster writing | our own beam search, no copies since tonight | [flex-fast](https://huggingface.co/Aslamsdm/indic-transcribe-flex-fast) (a day old, Malayalam only, compared only with its teacher) | no |
+| Who talks when | Nemotron-3-Diarization | DiariZen Large (weights non-commercial), pyannote community-1 (worse) | no |
+| Two at once | MossFormer2 | TF-Locoformer (heavier, licence not checked), [SE-DiCoW](https://huggingface.co/BUT-FIT/SE-DiCoW) (Apache-2.0, no Hindi or Telugu numbers) | no |
+| Times of words | SraVaani | Omnilingual CTC 300M, [FuseAlign](https://huggingface.co/Zyphra/fusealign) (both Apache-2.0) | no: SraVaani is needed for the language changes anyway |
+| Sounds | BEATs | EfficientSED fmn10 (MIT): lighter, a little less exact | no |
+| Feelings | WavLM large | nothing lighter with proof | no; ours in half precision instead |
+| Noise | none before the reader | papers agree: a filter before the reader mostly hurts | nothing to add |
+
+Tried and out: closing gaps of one voice up to 1 s instead of 0.6 (helps who-talks-when in [2610.20327](https://arxiv.org/abs/2610.20327)). Our 28 tuning calls, words wrong by speaker: Telugu 37.34 -> 37.45, Hindi 21.84 -> 22.19. 0.6 stays.
+Not for us: raw sound mixed back in by confidence ([2602.20967](https://arxiv.org/abs/2602.20967)). Read in full 29 Dec: noise with one talker, no talk at once, and every clip is read twice.
+
+Tried and out, 29 Dec: a second Telugu reader beside the first (37.21 -> 36.99, rule 0.3; twice the reading time); 1.0 s instead of 1.5 around an overlap (Telugu 37.15, Hindi 21.94 -> 22.13).

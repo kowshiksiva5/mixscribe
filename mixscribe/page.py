@@ -5,6 +5,7 @@ import html
 import itertools
 import json
 import subprocess
+import threading
 from pathlib import Path
 
 from . import feelings, pipeline, speakers
@@ -12,20 +13,22 @@ from .text import script_of
 
 PAGE = Path(__file__).with_name("page.html")
 SPOTS = 10  # places to check that the top of the page lists: more would not be listened to
+COPYING = threading.Lock()  # cli starts the copy early: whoever needs it next waits for that one
 LONG_SOUND = 8.0  # a sound that goes on for this many seconds is a line of its own, not a word inside a sentence
 
 
 def small_copy(wav: Path) -> bytes | None:
     """The recording as 32 kbit/s mono AAC (14 MB an hour), None when it cannot be made: the text matters more."""
     made = wav.with_name("page.m4a")
-    if not made.exists():
-        part = wav.with_name("page.part.m4a")
-        done = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(wav), "-c:a", "aac", "-b:a", "32k", "-movflags", "+faststart", str(part)],
-                              capture_output=True, text=True)
-        if done.returncode:
-            print(f"the page has no sound: {done.stderr.strip()[-300:]}", flush=True)
-            return None
-        part.replace(made)
+    with COPYING:
+        if not made.exists():
+            part = wav.with_name("page.part.m4a")
+            done = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(wav), "-c:a", "aac", "-b:a", "32k", "-movflags", "+faststart", str(part)],
+                                  capture_output=True, text=True)
+            if done.returncode:
+                print(f"the page has no sound: {done.stderr.strip()[-300:]}", flush=True)
+                return None
+            part.replace(made)
     return made.read_bytes()
 
 

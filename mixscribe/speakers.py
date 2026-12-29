@@ -10,11 +10,13 @@ SURE = 0.3  # the loudest voice leads the next by this much: the word is surely 
 
 def diarize(wav: Path) -> dict:
     """{'stride': seconds per frame, 'probs': [frames, speakers] activity, 'talk_seconds': {speaker: seconds}}."""
+    import mlx.core as mx
     from mlx_audio.vad import load
 
     model = load(MODEL, strict=True)
-    result = model.generate(str(wav))
-    probs = np.array(result.speaker_probs, dtype=np.float32)
+    probs = np.array(model.generate(str(wav)).speaker_probs, dtype=np.float32)
+    del model
+    mx.clear_cache()  # 1.4 GB that this process would hold to the end
     stride = len(_duration_probe(wav)) / 16000 / max(len(probs), 1)
     active = probs > 0.5
     keep = [s for s in range(probs.shape[1]) if active[:, s].sum() * stride >= 2.0]  # drop ghosts under 2 s

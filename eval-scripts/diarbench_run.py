@@ -8,9 +8,9 @@ Usage: diarbench_run.py run <name> <tune|heldout> [--code <folder holding a mixs
        diarbench_run.py pace <base> <new> --code-base <folder> --code-new <folder>
        diarbench_run.py memory <name> --code <folder>
 pace: the two versions timed back to back (base, new, new, base) on PACE_SAMPLES, so both see the same machine load;
-judge then takes that ratio for speed (his rule, 20 Dec: if the held-out timing fails, re-time paired under equal load).
+judge then takes that ratio for speed (rule of 20 Dec: if the held-out timing fails, re-time paired under equal load).
 memory: the MEMORY_EACH longest held-out samples per language, run with the whole-tree meter into runs/mem-<name>/;
-judge takes the memory gate from there (his call, 21 Dec: the 48 GB gate counts every process of a run).
+judge takes the memory gate from there (set on 21 Dec: the 48 GB gate counts every process of a run).
 The frozen baseline: --code with `git archive baseline-16dec mixscribe` unpacked (council final edit 1)."""
 import json
 import os
