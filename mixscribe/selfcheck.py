@@ -573,14 +573,18 @@ def run() -> int:
         raise AssertionError("an engine without an answer went unnoticed")
     spare = child.Helper("child")
     spare.dismiss()
-    dead = child.Helper("child")
-    dead.process.wait()
-    try:
-        dead.tell("x" * 100_000).answer(print)
-    except RuntimeError as why:
-        assert str(why).startswith("it stopped (exit 0)")
-    else:
-        raise AssertionError("an engine that was dead before its order went unnoticed")
+    for windows in (False, True):  # there the pipe of a dead engine gives another error
+        dead = child.Helper("child")
+        dead.process.wait()
+        if windows:
+            dead.process.stdin.close()
+            dead.process.stdin = mock.Mock(**{f"{what}.side_effect": OSError(22, "Invalid argument") for what in ("write", "flush", "close")})
+        try:
+            dead.tell("x" * 100_000).answer(print)
+        except RuntimeError as why:
+            assert str(why).startswith("it stopped (exit 0)")
+        else:
+            raise AssertionError("an engine that was dead before its order went unnoticed")
     # An engine may tell parts of its answer as it goes, and may be told more while it works.
     parts, talker = [], "import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom mixscribe import child\ncome = child.orders()\nwhile (order := come.get()) is not None:\n    print('Loading...')\n    print(json.dumps(order * 2), flush=True)\nprint(json.dumps('end'))"
     with mock.patch.object(child.subprocess, "Popen", lambda _, popen=subprocess.Popen, **more: popen([sys.executable, "-c", talker, str(Path(child.__file__).parent.parent)], **more)):

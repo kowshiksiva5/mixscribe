@@ -26,7 +26,7 @@ class Helper:
         try:
             self.process.stdin.write(json.dumps(order) + "\n")
             self.process.stdin.flush()
-        except BrokenPipeError:
+        except OSError:  # a broken pipe; Windows calls it an invalid argument
             pass  # it has stopped: answer() says why
         return self
 
@@ -35,7 +35,7 @@ class Helper:
         if part:
             try:
                 self.process.stdin.close()
-            except BrokenPipeError:
+            except OSError:
                 pass  # as in tell()
             said = ""
             for line in self.process.stdout:
