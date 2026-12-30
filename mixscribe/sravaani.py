@@ -32,6 +32,7 @@ class Sravaani:
 
         from . import weights
         from .bodhan_mlx import Listener
+        mx.set_cache_limit(1 << 28)
         folder = Path(snapshot_download(MODEL, revision=REVISION))
         spec = importlib.util.spec_from_file_location("sravaani_scripts", folder / "language_restriction.py")
         self.scripts = importlib.util.module_from_spec(spec)

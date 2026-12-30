@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from . import system
 from .audio import SR, decode, load
 
 CODE_REPO = "https://github.com/starkdmi/mossformer_se_mlx"
@@ -25,6 +26,7 @@ MIX_BACK = 0.3
 def code_dir(repo: str = CODE_REPO, revision: str = CODE_REVISION, folder: Path = CODE_DIR) -> Path:
     """The Python code of one of these ports at its pinned revision, cloned on first use."""
     if not (folder / ".git").exists():
+        system.may_fetch(f"the code of {repo}")
         folder.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", repo, str(folder)], check=True)
     head = subprocess.run(["git", "-C", str(folder), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -36,6 +38,7 @@ def code_dir(repo: str = CODE_REPO, revision: str = CODE_REVISION, folder: Path 
 
 def enhance(src: Path, dst: Path) -> None:
     """Enhanced `src` (16 kHz) plus MIX_BACK of the original, at 16 kHz, on the same timeline."""
+    from . import device  # noqa: F401  under Linux it brings the fast matrix product
     sys.path.insert(0, str(code_dir()))
     import generate  # the port's own loader and long-audio chunking
     from huggingface_hub import hf_hub_download
@@ -50,7 +53,7 @@ def enhance(src: Path, dst: Path) -> None:
     n = min(len(plain), len(clean))
     part = dst.with_name(dst.stem + ".part.wav")  # a stopped run must not leave a half file that looks finished
     sf.write(str(part), np.clip(clean[:n] + MIX_BACK * plain[:n], -1.0, 1.0), SR, subtype="PCM_16")
-    part.rename(dst)
+    part.replace(dst)
 
 
 def denoised(raw: Path, out: Path) -> Path:

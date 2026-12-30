@@ -12,6 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from .audio import SR, load, quiet_cuts
+from .speakers import turns
 from .text import collapse_loops, norm, script_runs, skeleton
 from .voices import PAD as AROUND, _same
 
@@ -110,9 +111,9 @@ def placed(rows: list[dict], words: list[dict]) -> list[dict]:
         while k + 1 < len(rows) and w["start"] + 1e-6 >= rows[k]["to"]:
             k += 1
         row = rows[k]
+        at, a, b = [p for p in row["pieces"] if p[0] <= max(0.0, w["start"] - row["at"])][-1]
 
-        def home(t: float) -> float:
-            at, a, b = [p for p in row["pieces"] if p[0] <= max(0.0, t - row["at"])][-1]
+        def home(t: float) -> float:  # the last word of a piece ends with it, not where the person's next talk begins
             return round(min(b, a + max(0.0, t - row["at"]) - at), 2)
         start = home(w["start"])
         out.append({"text": w["text"], "start": start, "end": max(start, home(w["end"])), "speaker": row["speaker"]})
@@ -156,21 +157,34 @@ def timed(text: str, heard: list[dict], pieces: list[tuple[float, float, float]]
 
 
 def woven(rows: list[dict], texts: list[str], heard: list[dict]) -> list[dict]:
-    """The transcript: everybody's words, turn by turn. `heard`: placed(). A turn stays whole when another person says
-    "hmm" into it, as people write such talk down."""
-    turns = []
-    for person in sorted({row["speaker"] for row in rows}):
-        theirs, words = [w for w in heard if w["speaker"] == person], []
-        for row, text in zip(rows, texts):
-            if row["speaker"] == person:
-                near = [w for w in theirs if any(a - 0.05 <= w["start"] <= b + 0.05 for _, a, b in row["pieces"])]
-                words += [{**w, "speaker": person} for w in timed(text, near, row["pieces"])]
-        for w in sorted(words, key=lambda w: w["start"]):
-            if turns and turns[-1][-1]["speaker"] == person and w["start"] - turns[-1][-1]["end"] <= TURN:
-                turns[-1].append(w)
+    """The transcript: everybody's words, turn by turn. `heard`: placed()."""
+    return whole_turns([w for row, text in zip(rows, texts) for w in row_words(row, text, heard)])
+
+
+def row_words(row: dict, text: str, heard: list[dict]) -> list[dict]:
+    """The words of one clip, at their times."""
+    near = [w for w in heard if w["speaker"] == row["speaker"] and any(a - 0.05 <= w["start"] <= b + 0.05 for _, a, b in row["pieces"])]
+    return [{**w, "speaker": row["speaker"]} for w in timed(text, near, row["pieces"])]
+
+
+def settled(rows: list[dict], read: dict[int, list[dict]], near: float = 1.5) -> list[dict]:
+    """The turns (speakers.turns) that will stay as they are, when only some clips are `read` ({number: row_words}): nothing of the same person
+    is still unread `near` them."""
+    unread = [(row["speaker"], a, b) for n, row in enumerate(rows) if n not in read for _, a, b in row["pieces"]]
+    return [turn for turn in turns(whole_turns([w for n in sorted(read) for w in read[n]]))
+            if not any(who == turn["speaker"] and a < turn["end"] + near and b > turn["start"] - near for who, a, b in unread)]
+
+
+def whole_turns(words: list[dict]) -> list[dict]:
+    """Everybody's words, turn by turn. A turn stays whole when another person says "hmm" into it, as people write such talk down."""
+    whole = []
+    for person in sorted({w["speaker"] for w in words}):
+        for w in sorted((w for w in words if w["speaker"] == person), key=lambda w: w["start"]):
+            if whole and whole[-1][-1]["speaker"] == person and w["start"] - whole[-1][-1]["end"] <= TURN:
+                whole[-1].append(w)
             else:
-                turns.append([w])
-    return [w for turn in sorted(turns, key=lambda turn: turn[0]["start"]) for w in turn]
+                whole.append([w])
+    return [w for turn in sorted(whole, key=lambda turn: turn[0]["start"]) for w in turn]
 
 
 def blocks(words: list[dict], cuts: list[float], activity: np.ndarray, stride: float) -> list[dict]:

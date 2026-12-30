@@ -14,12 +14,6 @@ TAKES = ["public.audio", "public.movie", "public.folder"]
 FILES = "com.apple.Automator.fileSystemObject"
 
 
-def tell(title: str, text: str) -> None:
-    """A macOS notification. Without one the run goes on all the same."""
-    script = 'on run said\ndisplay notification (item 2 of said) with title (item 1 of said)\nend run'
-    subprocess.run(["/usr/bin/osascript", "-e", script, title, text], capture_output=True)
-
-
 def install() -> Path:
     """Writes the menu entry, in place of an earlier one."""
     command = [sys.executable, "-m", "mixscribe.cli", "--open"]

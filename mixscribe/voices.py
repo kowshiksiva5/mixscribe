@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 from rapidfuzz import fuzz
+from scipy import fft
 
 from .audio import SR, load
 from .text import norm, script_of, skeleton
@@ -53,6 +54,8 @@ def _splitter():
     weights = hf_hub_download(WEIGHTS, "model_fp32.safetensors", revision=WEIGHTS_REVISION)  # first: offline and not here yet, it stops before any git clone
     sys.path.insert(0, str(code_dir(CODE_REPO, CODE_REVISION, CODE_DIR)))
     import mlx.core as mx
+
+    from .device import GPU, HALF
     from decoder import Decoder_MLX
     from dilated_dense_net import DilatedDenseNet_MLX
     from mlx.utils import tree_unflatten
@@ -64,7 +67,7 @@ def _splitter():
     from mossformerblock_gfsmn import MossformerBlock_GFSMN_MLX
     from scalenorm import ScaleNorm
 
-    HALF = mx.float16  # inside the layers; what goes from one to the next, and every norm, is in full
+    # HALF inside the layers; what goes from one to the next, and every norm, is in full
 
     def sized(self, x):  # ScaleNorm; a sum of squares does not fit into half precision
         x = x.astype(mx.float32)
@@ -99,7 +102,7 @@ def _splitter():
         return x + self.to_out(heard_u * v * mx.sigmoid(heard_v * u))
 
     # Every channel of the output reads its own EACH channels of the input, W points that are DIL apart.
-    apart = mx.fast.metal_kernel(name="wide", input_names=["inp", "weight"], output_names=["out"], source="""
+    shader = mx.fast.metal_kernel(name="wide", input_names=["inp", "weight"], output_names=["out"], source="""
         const int L = inp_shape[1], C = inp_shape[2], chan = thread_position_in_grid.x, time = thread_position_in_grid.y;
         const device T* w = weight + chan * W * EACH;
         T acc = 0;
@@ -109,20 +112,31 @@ def _splitter():
             const device T* p = inp + at * C + chan * EACH;
             for (int e = 0; e < EACH; ++e) acc += p[e] * w[k * EACH + e];
         }
-        out[time * (C / EACH) + chan] = acc;""")
+        out[time * (C / EACH) + chan] = acc;""") if GPU and mx.metal.is_available() else None
+
+    def apart(x, weight, wide, pad):  # weight: [channels, points, EACH]
+        channels, points, each = weight.shape
+        if shader is None and GPU:  # the same on an NVIDIA card
+            return mx.conv1d(x, weight, padding=pad, dilation=wide, groups=channels)
+        if shader is None:  # and on a processor, where the way over the spectrum is two to six times faster
+            frames, reach = x.shape[1], wide * (points - 1)
+            size = fft.next_fast_len(frames + reach, real=True)
+            turned = np.zeros((channels, each, reach + 1), np.float32)
+            turned[..., ::wide] = np.array(weight).transpose(0, 2, 1)[..., ::-1]
+            heard = np.array(x).reshape(frames, channels, each).transpose(1, 2, 0)
+            out = fft.irfft((fft.rfft(heard, size, workers=-1) * fft.rfft(turned, size, workers=-1)).sum(1), size, workers=-1)
+            return mx.array(out[:, reach - pad:][:, :frames].T.astype(np.float32))[None]
+        return shader(inputs=[x, weight], grid=(channels, x.shape[1], 1), threadgroup=(32, 8, 1), template=[("T", x.dtype), ("W", points), ("EACH", each), ("DIL", wide), ("PAD", pad)],
+                      output_shapes=[(1, x.shape[1], channels)], output_dtypes=[x.dtype])[0]
 
     def each_channel(self, x):  # [1, frames, channels], the same shape out
-        return x + apart(inputs=[x, self.weight], grid=(self.in_channels, x.shape[1], 1), threadgroup=(32, 8, 1),
-                         template=[("T", x.dtype), ("W", self.kernel_size), ("EACH", 1), ("DIL", 1), ("PAD", self.padding)],
-                         output_shapes=[x.shape], output_dtypes=[x.dtype])[0]
+        return x + apart(x, self.weight, 1, self.padding)
 
     def dense(self, x):  # [1, frames, 1, channels], the same shape out
         heard = out = x[:, :, 0]
         for i, (conv, norm, bend) in enumerate(zip(self.convs, self.norms, self.prelus)):
             weight, wide = conv.weight, 2 ** i  # [channels, points, 1, inputs of a channel]
-            out = apart(inputs=[heard, weight], grid=(self.in_channels, x.shape[1], 1), threadgroup=(32, 8, 1),
-                        template=[("T", x.dtype), ("W", weight.shape[1]), ("EACH", weight.shape[3]), ("DIL", wide), ("PAD", wide * (self.lorder - 1))],
-                        output_shapes=[(1, x.shape[1], self.in_channels)], output_dtypes=[x.dtype])[0]
+            out = apart(heard, weight.reshape(self.in_channels, weight.shape[1], -1), wide, wide * (self.lorder - 1))
             whole = out.astype(mx.float32)
             out = bend(((whole - whole.mean(1, keepdims=True)) * mx.rsqrt(whole.var(1, keepdims=True) + norm.eps) * norm.weight + norm.bias).astype(HALF))
             heard = mx.concatenate([out, heard], -1)
@@ -189,7 +203,7 @@ def split(wav: Path, speakers: Path, out: Path) -> None:
             at += len(voice) + int(GAP * SR)
     part = out.with_name(out.stem + ".part.wav")
     sf.write(str(part), np.concatenate(parts) if parts else np.zeros(SR, np.float32), SR, subtype="PCM_16")
-    part.rename(out)
+    part.replace(out)
     out.with_suffix(".json").write_text(json.dumps(rows))
 
 

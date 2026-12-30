@@ -4,11 +4,13 @@ import base64
 import html
 import itertools
 import json
+import re
 import subprocess
 import threading
 from pathlib import Path
 
 from . import feelings, pipeline, speakers
+from .system import ffmpeg
 from .text import script_of
 
 PAGE = Path(__file__).with_name("page.html")
@@ -23,7 +25,7 @@ def small_copy(wav: Path) -> bytes | None:
     with COPYING:
         if not made.exists():
             part = wav.with_name("page.part.m4a")
-            done = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(wav), "-c:a", "aac", "-b:a", "32k", "-movflags", "+faststart", str(part)],
+            done = subprocess.run([ffmpeg(), "-v", "error", "-y", "-i", str(wav), "-c:a", "aac", "-b:a", "32k", "-movflags", "+faststart", str(part)],
                                   capture_output=True, text=True)
             if done.returncode:
                 print(f"the page has no sound: {done.stderr.strip()[-300:]}", flush=True)
@@ -44,7 +46,7 @@ def spots(words: list[dict], receipt: dict, seconds) -> list[dict]:
     names = {id(w) for before, w in zip(said, said[1:]) if w["text"][:1].isupper() and script_of(w["text"]) == "latin" and len(w["text"]) > 2
              and not before["text"].endswith((".", "?", "!", "।"))}
     unsure = []
-    for sure, run in itertools.groupby(said, key=lambda w: bool(w["support"])):
+    for sure, run in itertools.groupby(said, key=lambda w: bool(w["support"] or "fixed" in w)):
         run = list(run)
         what = "a number" if any(id(w) in figures for w in run) else "a name?" if any(id(w) in names for w in run) else "a long run"
         if sure or (what == "a long run" and len(run) < 3):
@@ -68,14 +70,20 @@ def lines(words: list[dict], names: dict[int, str], moods: list[dict]) -> list[d
                     "name": names.get(turn["speaker"], "Unknown" if turn["speaker"] is None else f"Speaker {turn['speaker']}"),
                     "mood": feelings.feeling(moods, turn["start"], turn["end"]),
                     # [text, start, 0 sure / 1 only one reading / 2 a sound, the other reading]
-                    "words": [[w["text"], w["start"], 2 if "sound" in w else int(not w["support"]), w.get("other")] for w in turn["words"]]})
+                    "words": [[w["text"], w["start"], 2 if "sound" in w else int(not w["support"] and "fixed" not in w), w.get("other")] for w in turn["words"]]})
     return sorted(out, key=lambda line: line["start"])
 
 
-def render(turns: list[dict], checks: list[dict], title: str, facts: str, warnings: list[str], duration: float, wav: Path | None, draft: bool = False) -> str:
+def names_in(made: Path) -> dict[int, str]:
+    """The speakers' names on a page written before work/run.json kept them."""
+    data = re.search(r'<script id="data" type="application/json">(.*?)</script>', made.read_text(encoding="utf-8"), re.S) if made.exists() else None
+    return {t["speaker"]: t["name"] for t in json.loads(data[1])["turns"] if t.get("speaker") is not None and t["name"] != f"Speaker {t['speaker']}"} if data else {}
+
+
+def render(turns: list[dict], checks: list[dict], title: str, facts: str, warnings: list[str], duration: float, wav: Path | None, draft: bool = False, folder: str = "") -> str:
     sound = small_copy(wav) if wav else None
-    doc = {"title": title, "facts": facts, "warnings": warnings, "seconds": max(duration, 0.1), "draft": draft, "spots": checks, "turns": turns,
+    doc = {"title": title, "facts": facts, "warnings": warnings, "seconds": max(duration, 0.1), "draft": draft, "folder": folder, "spots": checks, "turns": turns,
            "unsure": any(w[2] == 1 for t in turns for w in t.get("words", ())),
            "audio": base64.b64encode(sound).decode() if sound else None}
     # "</script>" said in a recording must not end the page's data
-    return PAGE.read_text().replace("__TITLE__", html.escape(title)).replace("__DATA__", json.dumps(doc, ensure_ascii=False).replace("<", "\\u003c"))
+    return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(title)).replace("__DATA__", json.dumps(doc, ensure_ascii=False).replace("<", "\\u003c"))

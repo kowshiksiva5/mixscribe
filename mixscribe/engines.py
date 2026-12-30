@@ -191,16 +191,36 @@ def language_shares(wav: Path, windows: list[tuple[float, float]], helper: Helpe
 
 
 def _language_shares(asked) -> dict[str, float]:
-    """`asked` gives the sound and the windows once the model is there."""
+    """`asked` gives the sound and the windows once the model is there. Its listening half has left memory before its writing half is read."""
     import mlx.core as mx
+    from huggingface_hub import snapshot_download
+    from mlx.utils import tree_unflatten
     from mlx_whisper.audio import N_FRAMES, N_SAMPLES, log_mel_spectrogram, pad_or_trim
-    from mlx_whisper.load_models import load_model
+    from mlx_whisper.whisper import ModelDimensions, Whisper
+
+    from .device import HALF
     mx.set_cache_limit(1 << 28)
-    model, total = load_model(WHISPER, dtype=mx.float16), {}
+    folder = Path(snapshot_download(WHISPER))
+    config = json.loads((folder / "config.json").read_text())
+    model, total = Whisper(ModelDimensions(**{name: value for name, value in config.items() if name != "model_type"}), HALF), {}
+
+    def put(half: str) -> None:
+        with np.load(folder / "weights.npz") as held:
+            model.update(tree_unflatten([(name, mx.array(held[name]).astype(HALF)) for name in held.files if name.startswith(half)]))
+        mx.eval(model[half].parameters())
+
+    put("encoder")
     audio, windows = asked()
+    heard = []
     for a, b in windows:
         mel = log_mel_spectrogram(audio[int(a * SR):int(b * SR)], n_mels=model.dims.n_mels, padding=N_SAMPLES)
-        for code, share in model.detect_language(pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16))[1].items():
+        heard.append(model.encoder(pad_or_trim(mel, N_FRAMES, axis=-2).astype(HALF)[None]))
+        mx.eval(heard)
+    del model.encoder
+    mx.clear_cache()
+    put("decoder")
+    for sound in heard:
+        for code, share in model.detect_language(sound)[1][0].items():
             total[code] = total.get(code, 0.0) + share / len(windows)
     return {code: round(share, 3) for code, share in sorted(total.items(), key=lambda x: -x[1])[:8]}
 

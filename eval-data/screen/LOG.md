@@ -967,3 +967,88 @@ Words wrong %, spelling in either script, our own tuning calls only, each call r
 - **Telugu on the held-out calls (tenth look, 67 calls, 42 recordings, rule fixed before): passes.** Either script 45.49 -> 43.92 (95% interval of the change -2.47 to -0.85; 30 recordings better, 12 worse), by speaker 48.55 -> 46.87 (-2.49 to -0.94),
   strict 46.51 -> 44.47 (-2.96 to -1.29), letters 31.39 -> 31.01 (-1.12 to 0.23: no clear change). Spread over many calls: the best one gives 156 of the 983 words gained. 20 calls read on the Mac, 47 on Kaggle's processors; the same calls read
   twice agree on 99.3 to 99.7% of the words. The held-out calls have now been looked at ten times.
+
+## 30 Dec 2026: room sound mixed back into the split voices (no training)
+Share r of the room in place of r of the split voice, only where voices.split made one; 28 judging calls, by speaker, rule at least 0.3 better.
+
+| | Telugu | Hindi |
+|---|---|---|
+| live chain | 37.21 | 21.94 |
+| r 0.15 | 37.21 | 21.99 |
+| r 0.3 | 37.18 | 21.88 |
+
+Out. Chain run through scratch r10/chain-mix.py; about 150 s per language, 6.1 GB.
+
+## 30 Dec 2026: one small model against the chain (free Colab T4, 86 min, 0 units; eval-scripts/slm)
+17 public judging calls (7 Hindi, 10 Telugu) by speaker, and T1 clean (25 min). Words wrong, lower is better; "ours" is the live chain on the same calls.
+MOSS hears the whole recording and names speakers itself. Qwen and Gemma cannot, so they got OUR clips per person and were told the language: a help for them.
+
+| Model | Hindi calls | ours | Telugu calls | ours | T1 Hindi-Eng / Telugu-Eng / all |
+|---|---|---|---|---|---|
+| live chain | 15.5 (7) | | 35.8 (10) | | 8.1 / 20.8 / 13.1 |
+| Gemma 4 E2B-it | 33.4 (7) | 15.5 | 72.6 (10) | 35.8 | 10.9 / 35.5 / 20.6 |
+| Qwen3-ASR 1.7B + Indic add-on | 28.7 (3) | 16.9 | 71.6 (7) | 31.2 | 17.4 / 32.1 / 23.2 |
+| Qwen3-ASR 1.7B as released | not run | | not run | | 15.5 / 66.2 / 35.5 |
+| MOSS-Transcribe-Diarize 0.9B | 89.4 (4) | 16.7 | 92.2 (7) | 31.2 | 86.3 / 97.4 / 90.7 |
+
+Letters are not the reason: scored by sound Gemma 33.7 / 72.9, Qwen 38.8 / 77.1, MOSS 84.7 / 87.2. Gemma writes Telugu in English, Malayalam or Korean letters; Qwen loops.
+Qwen and MOSS reached their time limit before all calls. VibeVoice-ASR did not start (bitsandbytes missing on the machine); a 9B model, not small, so not repeated.
+
+## 30 Dec 2026: Indian and multilingual models on the same clips (closed 13:58)
+
+Words wrong in %, Hindi calls / Telugu calls / T1 mixed, clips and language given. mixscribe 15.5 / 35.8 / 13.1; Bodhan Flex 18.8 / 41.4 / 13.1; Bodhan Core 20.9 / 44.4 / 19.0; Parrotlet 2.5 Pro 21.7 / 42.4 on 1 of 10 calls (mixscribe 27.3 there) / 16.8; Hima 22.6 / 44.7 / 15.9; SraVaani 1.5 32.4 / 46.3 / 17.7; Koyal 600M 32.6 / 50.9 / 18.8; Gemma 4 E2B 33.4 / 72.6 / 20.6; IndicConformer 120M 37.6 / 50.7 / 21.0 (best of two ways); Shruti 55M 39.0 / 63.6 / 19.9; omniASR 1B 49.8 / 77.9 / 20.3; Whisper large-v3 54.2 / 94.9 / 31.2; OpenArcane 0.6B T1 only 24.5. No score: Seamless v2, IndicConformer 600M int8 copy. Unfinished for want of a free card: omniASR short pieces, Seamless, OpenArcane, Parrotlet.
+
+Only words that change the meaning (his rule, meaning.py), Hindi / Telugu calls: mixscribe 8.9 / 16.5; Flex 11.4 / 20.9; Core 10.9 / 22.1.
+
+## 30 Dec 2026, 15:10: blind test, mixscribe against Bodhan alone
+
+17 calls whole, two judges without names, places that change the meaning per 100 words (Codex / Sonnet): mixscribe 2.0 / 1.3, Core alone 2.4 / 1.3, Flex alone 2.8 / 1.7. mixscribe and Core both better than Flex; mixscribe against Core not decided. mixscribe loses less and invents more (47 / 65 places against 7 / 15). Rule, plan review and scripts: eval-scripts/slm/blind/.
+
+## 30 Dec 2026, 15:45: why words are invented or missed, and four cheap rules (none taken; eval-scripts/slm/words)
+The 17 calls of the blind test, the finished transcripts of the day, one speaker matched to one speaker, words that change the meaning. Hindi: 7,602 words said, 232 too many, 199 missing.
+Telugu: 5,348 said, 167 too many, 402 missing.
+- **Too many:** about two thirds were heard by both of our readers, and 267 of 399 stand in the text of raw Flex too. Read one by one, most are quiet real talk that the reference leaves
+  out, or talk written under another person. Few are made up.
+- **Missing:** 257 of the 402 Telugu words lie where two or more people talk at once, and half of those are in no reader's text (SraVaani, Flex, Core). Only 67 of all 601 lie in a gap of our transcript.
+
+Rules on the finished text, all mistakes per 100 words (base 13.27 Hindi, 27.49 Telugu):
+
+| Rule | Hindi | Telugu |
+|---|---|---|
+| drop runs that only one reader heard | +3.3 to +4.4 | 0 to +0.5 |
+| add runs that only SraVaani heard | +0.4 to +2.6 | +0.25 to +2.1 |
+| a third reading (Core or Flex as released) breaks the tie | worse in every form | worse in every form |
+| the same 3 words under two people within 0.7 s: keep one | -0.22 | -0.02 |
+
+Only the last one helped, so it was tried on the 11 other judging calls, with the rule set before: in only if the total falls in both languages. It rose: Hindi 22.32 -> 22.48, Telugu
+31.04 -> 31.07 (two words: +0.43, +0.12). **Out.** The text stays as it was. What is left for a wrong or a missed name is the dictionary, and it now learns from corrections.
+
+## 30 Dec 2026, 16:00: what a fresh install writes (Bodhan as released, person by person; eval-scripts/slm/words/light.py)
+The 28 judging calls, everything the same but the trained files. Words wrong by speaker, English in either script; "meaning": places per 100 words where the word itself is another one.
+
+| | Hindi (14) | Telugu (14) |
+|---|---|---|
+| our trained files (copies that never heard the call) | 22.01, meaning 19.8 | 37.18, meaning 29.9 |
+| as released | 26.47, meaning 32.7 | 40.89, meaning 34.0 |
+| for comparison: the vote with the 30B model, trained files in it | 28.3 | 46.1 |
+
+The trained files win in 11 and 12 of 14 calls. Without them the light way is still better than the vote with the 30B model, so it is now the normal way for everybody; `--full` stays for
+other languages. The high "meaning" number of released Hindi is writing, not hearing (script_of_miss.py): 10.1 of 100 words are English ones in
+Hindi letters, which this count takes for other words, against 0.3 with our files.
+
+## 30 Dec 2026, 16:03: does the program for every system still write the same here?
+The new program (ab882cd) from nothing against the runs of the program before it (d5c0d91), same trained copies, this Mac: hindi_054 4,418 words, telugu_038 2,544, hindi_041 1,183, telugu_069 3,382.
+Every word, time and speaker is the same in all four. 20 to 140 s beside other work, 7.6 GB at the most.
+
+## 30 Dec 2026, from 17:20: another runtime (ONNX Runtime, the Neural Engine)
+MLX fills the graphics chip; the Neural Engine is idle. ONNX Runtime 1.32 with its Core ML provider (ML Program, half precision, fixed shapes) reaches it.
+- A transformer the size of WavLM large: about 5 TFLOPs there, whatever else the graphics chip does. MatMul weights are stored as text and take 15 s at every start; the same weights as 1 x 1 convolutions 0.4 s.
+- Feelings model, first try: shares off by up to 0.25. Step by step: a MatMul with a small constant (the gate) comes out 10 % wrong, as a grouped convolution exact; layers 1 to 22 then 0.6 % off; layers 23 and 24 have scores up to 26,000 and
+  drift 14 and 34 %; the front (sound to frames) drifts from 3 % in its first layer to 38 % in its last. So 22 layers go there, the rest stays on the graphics chip: 153 stretches, no share off by more than 0.010, no shown feeling changed.
+- Alone it is not faster (12 s against 8), but it runs beside Bodhan. Not moved: SraVaani (about 3 s to win, and its word times decide the text), sounds (1 s), Bodhan (its writing steps change size all the time).
+- Not taken: shorter clips, joined matrices, dropping weak beams (20 of 28 Telugu texts the same), normal instead of low priority.
+- To run beside Bodhan the feelings would be judged before the text exists, on turns made of SraVaani's words. Rule fixed before: on the 28 judging calls, the share of turns shown as happy with a laugh marked by people minus the share without one may fall by 3 points at most.
+  Final turns 47.5 % and 4.9 % (42.6 apart), SraVaani's turns 41.7 % and 4.5 % (37.2 apart; 95 % interval of the difference -10.0 to +4.9; 223 turns with a laugh, 2,132 without). NOT taken. An earlier count (56.4 apart) was void: word ends before a pause were many seconds late.
+- Taken instead: the final turns, as soon as they are certain. Bodhan tells each clip's text when its beams end; a turn is certain when none of the same person's unread talk is within 1.5 seconds. Rule fixed before: the same stretches and the same transcript line for line as without the engine on five recordings, and
+  two of them at least 2 s faster, runs in turns. With the engine against without, seconds: 25 minutes clean 40.1 and 38.5 against 41.9 and 40.8; Telugu call 42.2 and 44.0 against 48.0 and 44.7; Hindi call 42.5 against 42.0; 25 minutes noisy 49.5 against 52.4; meeting 56.9 against 59.0. Every line the same. A small gain, 5 % over all runs.
+- Bodhan without copying its memory (07476aa) on the 28 judging calls, same clips: Telugu 37.21 -> 37.25, Hindi 21.94 -> 21.97 by speaker (allowed since 28 Dec: 37.54 and 22.04); 665 of 707 clips the same text. In T1 one number got worse by it: "30 000" became "30 1000".

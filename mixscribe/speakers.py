@@ -13,7 +13,11 @@ def diarize(wav: Path) -> dict:
     import mlx.core as mx
     from mlx_audio.vad import load
 
+    from .device import GPU
+
     model = load(MODEL, strict=True)
+    if not GPU:
+        model.set_dtype(mx.float32)  # it comes in bfloat16, for which a processor under Linux has no fast code
     probs = np.array(model.generate(str(wav)).speaker_probs, dtype=np.float32)
     del model
     mx.clear_cache()  # 1.4 GB that this process would hold to the end

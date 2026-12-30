@@ -1,7 +1,6 @@
 """Checks that need no model or recording: `mixscribe selfcheck`. Fails loudly if the text, audio or consensus logic breaks."""
 import argparse
 import contextlib
-import fcntl
 import io
 import json
 import os
@@ -16,7 +15,7 @@ from unittest import mock
 
 import numpy as np
 
-from . import bodhan, bodhan_mlx, child, cli, feelings, finder, page, pipeline, sounds, speakers, tracks, voices
+from . import bodhan, bodhan_mlx, child, cli, dictionary, feelings, finder, neural, page, pipeline, sounds, speakers, system, tracks, voices
 from .cli import (USUAL, claim, fitting, focus_plans, marked, other_readings, recognised, render_markdown, render_srt, sample_windows, seconds,
                   talk_windows, unexpected, with_sounds)
 from .engines import looping_tail, prompt_for, reread_tail
@@ -183,18 +182,19 @@ def run() -> int:
     assert pipeline._loops(looped) and not pipeline._loops(talk + [{"text": "bye"}] * 7)  # a few real repeats are talk
     # a child engine ends once the run that started it is gone
     waits = "import sys, time; sys.path.insert(0, sys.argv[1]); from mixscribe.child import stop_with_parent; stop_with_parent(0.1); print('up', flush=True); time.sleep(30)"
-    starts = f"import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {waits!r}, sys.argv[1]]).pid, flush=True); import time; time.sleep(30)"
+    starts = (f"import os, subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {waits!r}, sys.argv[1]], "
+              "env={**os.environ, 'MIXSCRIBE_PARENT': str(os.getpid())}).pid, flush=True); import time; time.sleep(30)")
     parent = subprocess.Popen([sys.executable, "-c", starts, str(Path(__file__).resolve().parent.parent)], stdout=subprocess.PIPE, text=True)
     orphan = int(parent.stdout.readline())
     assert parent.stdout.readline().strip() == "up"  # the child writes to the same pipe once it watches
     parent.kill()
     parent.wait()
     for _ in range(50):
-        if subprocess.run(["ps", "-p", str(orphan)], capture_output=True).returncode:
+        if str(orphan) not in subprocess.run(["tasklist", "/fi", f"pid eq {orphan}"] if system.WINDOWS else ["ps", "-p", str(orphan)], capture_output=True, text=True).stdout:
             break
         time.sleep(0.1)
     else:
-        os.kill(orphan, signal.SIGKILL)
+        os.kill(orphan, signal.SIGTERM)
         raise AssertionError("a child engine outlived its run")
     stray = placed()
     stray["words"][50]["start"] += 20.0
@@ -235,6 +235,16 @@ def run() -> int:
     words, rows = pipeline.consensus(passes, [0.0, 30.0])
     assert rows[0]["pass"] in ("a", "b") and all(w["support"] >= 1 for w in words), rows
     # SraVaani's windows end at a pause: noise with a 0.3 s silence at 12.5 s is cut there, and no window runs past 15 s.
+    # what computes on a processor outside macOS gives what MLX gives
+    import mlx.core as mx
+
+    from . import processor
+    rng = np.random.default_rng(3)
+    q, k, v, x = (mx.array(rng.normal(scale=3, size=(2, 4, n, 8)).astype(np.float32)) for n in (5, 7, 7, 600))
+    for mask in (None, "causal", mx.array(rng.random((2, 1, 5, 7)) < 0.7), mx.array(rng.normal(size=(5, 7)).astype(np.float32))):
+        assert abs(processor.attention(q, k, v, scale=0.3, mask=mask) - processor.WAS["attention"](q, k, v, scale=0.3, mask=mask)).max() < 1e-4
+    assert all(abs(getattr(processor, name)(x, **more) - processor.WAS[name](x, **more)).max() < 1e-5 for name, more in (("softmax", {"axis": -1}), ("sigmoid", {}), ("erf", {})))
+
     from .audio import SR, language_cuts, quiet_cuts
     noise = np.random.default_rng(0).normal(0, 0.1, 40 * SR).astype(np.float32)
     noise[int(12.5 * SR):int(12.8 * SR)] = 0
@@ -518,6 +528,19 @@ def run() -> int:
     assert cut[0][0] == 0.0 and cut[-1][1] == 29.9 and all(feelings.SHORTEST <= b - a <= feelings.LONGEST for a, b in cut), cut
     kept = [{"start": 0.0, "end": 10.0, "likely": {"happy": 0.9, "neutral": 0.1}}, {"start": 10.0, "end": 12.0, "likely": {"happy": 0.1, "neutral": 0.9}},
             {"start": 20.0, "end": 30.0, "likely": {"happy": 0.1, "neutral": 0.9}}]
+    if neural.THERE:  # what neural.Graph writes is what ONNX Runtime reads: a convolution, its bias, a norm
+        import onnxruntime
+        graph, x, weight = neural.Graph(), np.random.default_rng(0).standard_normal((1, 4, 1, 700)).astype(neural.HALF), np.random.default_rng(1).standard_normal((600, 4))
+        out = graph.norm(graph.conv(graph.end(11, "x", x.shape), weight, np.ones(600)), np.full(600, 2.0), np.zeros(600))
+        graph.end(12, graph.Identity(out, to="out"), (1, 600, 1, 700))
+        with tempfile.TemporaryDirectory() as folder:
+            graph.save(Path(folder))
+            got = onnxruntime.InferenceSession(Path(folder) / "graph.onnx", providers=["CPUExecutionProvider"]).run(None, {"x": x})[0][0, :, 0]
+        want = weight @ x[0, :, 0] + 1
+        want = 2 * (want - want.mean(0)) / want.std(0)
+        assert np.abs(got - want).max() < 0.05, np.abs(got - want).max()
+    room = feelings.rooms({7: 50, 8: 599, 9: 400, 10: 150, 11: 60})
+    assert room == [[(8, 0, 599)], [(9, 0, 400), (10, 400, 550), (7, 550, 600)], [(11, 0, 60)]], room  # full, and nothing over another
     assert [feelings.feeling(kept, *x) for x in ((0.0, 12.0), (9.0, 12.0), (20.0, 30.0), (40.0, 41.0))] == ["happy", None, None, None]
     # A chain that resumes too early hears the last sentences again: they stand once. A repair's lead-in is not its own.
     heard = [{"text": "klmnprst"[i % 8] + "o" + "klmnprst"[i // 8] + "a", "start": float(i), "end": i + 0.5} for i in range(60)]
@@ -534,7 +557,7 @@ def run() -> int:
     assert [w["text"] for w in whole] == [w["text"] for w in heard], len(whole)
 
     # Without the model's answer the feelings step fails cleanly: nothing is kept that a later run would take for one.
-    with tempfile.TemporaryDirectory() as folder, mock.patch.object(child.sys, "executable", "/usr/bin/true"):
+    with tempfile.TemporaryDirectory() as folder, mock.patch.object(child.subprocess, "Popen", lambda _, popen=subprocess.Popen, **more: popen([sys.executable, "-c", ""], **more)):
         try:
             feelings.judged(Path("x.wav"), [[0.0, 5.0]], Path(folder) / "feelings.json")
         except RuntimeError:
@@ -550,6 +573,18 @@ def run() -> int:
         raise AssertionError("an engine without an answer went unnoticed")
     spare = child.Helper("child")
     spare.dismiss()
+    dead = child.Helper("child")
+    dead.process.wait()
+    try:
+        dead.tell("x" * 100_000).answer(print)
+    except RuntimeError as why:
+        assert str(why).startswith("it stopped (exit 0)")
+    else:
+        raise AssertionError("an engine that was dead before its order went unnoticed")
+    # An engine may tell parts of its answer as it goes, and may be told more while it works.
+    parts, talker = [], "import json, sys\nsys.path.insert(0, sys.argv[1])\nfrom mixscribe import child\ncome = child.orders()\nwhile (order := come.get()) is not None:\n    print('Loading...')\n    print(json.dumps(order * 2), flush=True)\nprint(json.dumps('end'))"
+    with mock.patch.object(child.subprocess, "Popen", lambda _, popen=subprocess.Popen, **more: popen([sys.executable, "-c", talker, str(Path(child.__file__).parent.parent)], **more)):
+        assert child.Helper("child").tell(1).tell(2).answer(parts.append) == "end" and parts == [2, 4], parts
     assert spare.process.returncode is not None
     # A sound goes to the voice heard in it, not to the nearest speaker; between two speakers it is nobody's.
     diar = {"stride": 0.5, "probs": np.array([[0.9, 0.0]] * 4 + [[0.0, 0.9]] * 2 + [[0.0, 0.0]] * 4)}
@@ -630,6 +665,11 @@ def run() -> int:
     heard = tracks.placed([{"speaker": 1, "pieces": pieces, "at": 0.0, "to": 4.35}, {"speaker": 0, "pieces": [(0.0, 11.0, 12.0)], "at": 4.35, "to": 5.35}],
                           [{"text": "मीटिंग", "start": 0.5, "end": 0.9}, {"text": "कल", "start": 2.45, "end": 2.8}, {"text": "हाँ", "start": 4.45, "end": 4.7}])
     assert [(w["text"], w["start"], w["speaker"]) for w in heard] == [("मीटिंग", 10.5, 1), ("हाँ", 11.1, 0), ("कल", 20.1, 1)]
+    # Which turns are there to stay while clips are still being read: none of the same person's unread talk is near.
+    talks = [{"speaker": who, "pieces": [(0.0, a, b)], "at": 0.0, "to": b - a} for who, a, b in ((0, 0.0, 2.0), (0, 3.0, 5.0), (1, 5.5, 6.0), (0, 9.0, 10.0))]
+    known = {n: tracks.row_words(talks[n], "yes yes", []) for n in range(4)}
+    stay = lambda *read: [(turn["speaker"], turn["start"]) for turn in tracks.settled(talks, {n: known[n] for n in read})]
+    assert stay(0) == [] and stay(0, 1) == [(0, 0.0)] and stay(1, 2) == [(1, 5.5)] and stay(0, 1, 2, 3) == [(0, 0.0), (1, 5.5), (0, 9.0)], [stay(0), stay(0, 1), stay(1, 2), stay(0, 1, 2, 3)]
     words = tracks.timed("meeting तो कल है", [w for w in heard if w["speaker"] == 1], pieces)
     assert [w["support"] for w in words] == [1, 0, 1, 0] and words[0]["start"] == 10.0 and words[2]["start"] == 20.1 and 10.0 < words[1]["start"] < 20.1
     assert all(a["start"] <= b["start"] and a["start"] <= a["end"] for a, b in zip(words, words[1:])) and tracks.timed("", heard, pieces) == []
@@ -661,6 +701,7 @@ def run() -> int:
         wavs = audio.prepare(quiet, Path(folder) / "work", ["raw", "hp"])
         assert abs(audio.level_report(audio.load(wavs["raw"]))["speech_db"] - audio.SPEECH_LEVEL_DB) < 1
         assert audio.level_report(audio.load(wavs["hp"]))["speech_db"] > -30 and 35 < float((Path(folder) / "work" / "gain_db.txt").read_text()) < 45
+        assert page.small_copy(wavs["raw"])[4:8] == b"ftyp"  # the page's sound: this ffmpeg can write AAC
         # The clips come back from their file as they went in.
         rows = tracks.write(clips, [{"speaker": 0, "pieces": []} for _ in clips], Path(folder) / "tracks.wav")
         assert [len(c) for c in tracks.read(Path(folder) / "tracks.wav")] == [len(c) for c in clips] and rows[0]["at"] == 0 and rows[1]["at"] == rows[0]["to"]
@@ -703,17 +744,34 @@ def run() -> int:
             for _ in range(2):
                 with contextlib.suppress(ValueError), cli.alone():
                     with open(Path(folder) / "running") as other:
-                        try:
-                            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            raise AssertionError("two runs at the same time")
-                        except BlockingIOError:
-                            pass
+                        assert not system.held(other), "two runs at the same time"
                     raise ValueError
+        # The dictionary: a wrong word is put right in its place, everywhere or at one moment; only what is nobody's everyday word is learned for later.
+        out = Path(folder) / "calls" / "c.mixscribe"
+        mine = Path(folder) / "mine" / "names.txt"
+        assert dictionary.add(["Asha", "Asha", "kuber  netis = Kubernetes"], mine) == ["Asha", "kuber netis = Kubernetes"] and dictionary.add(["Asha"], mine) == []
+        assert dictionary.expected(mine) == ["Asha", "Kubernetes"] and dictionary.expected(Path(folder) / "none.txt") == []
+        dictionary.add(["0:04 cut = kite"], out / dictionary.FIXES)
+        say = lambda text, person=0: [{"text": w, "start": float(n), "end": n + 0.5, "speaker": person, "support": 0} for n, w in enumerate(text.split())]
+        right = dictionary.fixed(say("cut the kuber netis, and cut cut.") + say("kuber") + say("netis", 1), *dictionary.fixes(out, mine))
+        assert " ".join(w["text"] for w in right) == "cut the Kubernetes, and kite cut. kuber netis" and (right[2]["start"], right[2]["end"], right[2]["was"]) == (2.0, 3.5, "kuber netis,")
+        assert dictionary.learned(["kuber netis = Kubernetes", "cut = kite", "0:04 cut = Kubernetes", "నేను = మేము"]) == ["kuber netis = Kubernetes", "Kubernetes"]
+        assert dictionary.learned(["0:04 cut = Kubernetis", "0:04 Kubernetis = Kubernetes"]) == ["Kubernetes", "Kubernetes"] and dictionary.learned(["kuber netis = Kubernetis", "Kubernetis = Kubernetes"])[0] == "kuber netis = Kubernetes"
+        (out / "old.html").write_text(page.render([{"start": 0.0, "end": 1.0, "speaker": 0, "name": "Asha", "words": []}, {"start": 1.0, "end": 2.0, "speaker": 1, "name": "Speaker 1", "words": []}], [], "t", "", [], 2.0, None), encoding="utf-8")
+        assert page.names_in(out / "old.html") == {0: "Asha"} and page.names_in(out / "none.html") == {}
+        (out / "bom.txt").write_bytes("\ufeffAsha".encode()); assert dictionary.add(["Asha", "Priya"], out / "bom.txt") == ["Priya"] and dictionary.lines(out / "bom.txt") == ["Asha", "Priya"]
+        assert " ".join(w["text"] for w in dictionary.fixed(say("कुबेर नेटिस चलाओ"), [dictionary.parsed("कुबेर नेटिस = Kubernetes")])) == "Kubernetes चलाओ"
+        put = lambda text, own, everywhere=(): " ".join(w["text"] for w in dictionary.fixed(say(text), list(map(dictionary.parsed, own)), list(map(dictionary.parsed, everywhere))))
+        assert put("cut a kite", ["cut = kite", "0:00.00 kite = kit"]) == "kit a kite" and put("in York", ["York = New York"]) == "in New York"  # a second look at a place, and no word twice
+        assert put("cut cut cut", ["0:01.00 cut = kite"]) == "cut kite cut" and put("cut cut", ["0:01 cut = kite"]) == "cut kite"
+        assert put("kuber netis", ["Kubernetes = Cuban"], ["kuber = Cooper", "kuber netis = Kubernetis", "Kubernetis = Kubernetes"]) == "Cuban" and put("cut", ["cut = kite"], ["cut = Kat"]) == "kite"
+        assert put('(cut) "cut", — cut।', ["cut = kite"]) == '(kite) "kite", — kite।' and put("C and C++", ["C++ = Rust"], ["E=mc²"]) == "C and Rust" and put("E is", [], ["E=mc²"]) == "E is" and dictionary.parsed("E=mc²") == (None, (), "E=mc²")
+        assert dictionary.fixed(say("cut"), [dictionary.parsed("cut = kite")])[0]["support"] == 0 and page.lines(dictionary.fixed(say("cut"), [dictionary.parsed("cut = kite")]), {}, [])[0]["words"][0][2] == 0
         with mock.patch.object(finder, "MENU", Path(folder) / "Transcribe.workflow"), mock.patch.object(finder.subprocess, "run"):
             made = finder.install() / "Contents"
         flow = plistlib.loads((made / "document.wflow").read_bytes())
         script = flow["actions"][0]["action"]["ActionParameters"]["COMMAND_STRING"]
         assert plistlib.loads((made / "Info.plist").read_bytes())["NSServices"][0]["NSMenuItem"]["default"] == "Transcribe"
-        assert subprocess.run(["/bin/zsh", "-n", "-c", script]).returncode == 0 and '--open -- "$@"' in script
+        assert '--open -- "$@"' in script and (not system.MAC or subprocess.run(["/bin/zsh", "-n", "-c", script]).returncode == 0)
     print("selfcheck ok")
     return 0

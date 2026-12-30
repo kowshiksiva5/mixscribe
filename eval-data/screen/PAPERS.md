@@ -78,3 +78,20 @@ Tried and out: closing gaps of one voice up to 1 s instead of 0.6 (helps who-tal
 Not for us: raw sound mixed back in by confidence ([2602.20967](https://arxiv.org/abs/2602.20967)). Read in full 29 Dec: noise with one talker, no talk at once, and every clip is read twice.
 
 Tried and out, 29 Dec: a second Telugu reader beside the first (37.21 -> 36.99, rule 0.3; twice the reading time); 1.0 s instead of 1.5 around an overlap (Telugu 37.15, Hindi 21.94 -> 22.13).
+
+## One model or a chain of parts, and hearing people who talk at once (30 Dec 2026)
+Read by me: the abstracts of all, and the parts with the numbers quoted here. None of these papers tests Telugu.
+
+| Paper | What they found | For us |
+|---|---|---|
+| [2603.22709](https://arxiv.org/abs/2603.22709), three English sets | one-model systems keep up with two people, get worse with more people and more overlap; chains of parts hold | keep the chain |
+| [2610.08063](https://arxiv.org/abs/2610.08063), NTT, MLC-SLM challenge | chain (who talks, then a trained Qwen3-ASR) more reliable than a trained VibeVoice; best chain 15.28 on the development set | the same |
+| [2610.25824](https://arxiv.org/abs/2610.25824) MS-Bench | in overlap 71 to 93 % of the talk is noticed, only 31 to 63 % is put under the right person | overlap is the open problem for everybody |
+| [2604.22467](https://arxiv.org/abs/2604.22467) DM-ASR | a small reader (0.6B) that hears the mixed room and is TOLD who talks when: 18.5 against 32.3 for a chain that cuts the sound (AMI, close microphones). Theirs was trained on 630 h of such talk, the chain was not | **the direction that fits us** |
+| [2611.10659](https://arxiv.org/abs/2611.10659) Pandemonium (weights CC-BY-4.0, English) | the same idea on Parakeet, everybody read together, marks repaired on the way: 16.3 -> 14.7 with true marks, 20.0 -> 19.2 with found ones; 4,000 h made up + 4,600 h machine-labelled + 115 h real | the same direction; needs far more training than a free card gives |
+| [2611.16371](https://arxiv.org/abs/2611.16371) SSC | only 1.46M new weights tell Qwen3-ASR 0.6B who talks: 6 % fewer errors than the older way of telling it; eight graphics cards, 15,000 steps | the light form of it |
+| [2609.30476](https://arxiv.org/abs/2609.30476) | strength of "listen to this person" set per clip while writing: up to 5.6 % fewer errors than the same model without | only for a model trained this way |
+| [2505.22013](https://arxiv.org/abs/2505.22013) MISP 2025 | room sound mixed back into the split voice; the share chosen per clip by a small trained helper | tried without the helper, see LOG.md |
+| [2609.24199](https://arxiv.org/abs/2609.24199) Vimarsha, [2603.00941](https://arxiv.org/abs/2603.00941) OIWER | usual scores count allowed Indian spellings as mistakes; with them allowed the average falls from 18.1 to 11.5 (OIWER) | our Telugu score holds many of these |
+| [Moshi 600M blog](https://huggingface.co/blog/edwixx/shrinking-full-duplex-speech-training-a-600m-moshi) | English model that listens and talks back; does not write down the talk; no weights | no |
+| [whisper.blood](https://github.com/Heman10x-NGU/whisper.blood) | Whisper base.en and small.en very fast; English only | its speed trick (many pieces on one read of the weights) is already in ours |

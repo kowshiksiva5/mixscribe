@@ -6,10 +6,13 @@ import importlib.util
 import json
 import math
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+
+from .device import HALF
 
 SR, HOP, WINDOW, FFT, BANDS = 16000, 160, 400, 512, 128
 MOST = 512  # tokens written for one clip
@@ -22,7 +25,8 @@ TOGETHER = 8  # clips listened to at once
 # call's own among them, 28 tuning calls: names written right, Telugu 212 of 334 -> 273 (0.75: 285, but twice as many that nobody said; 2: hundreds),
 # Hindi 24 of 64 -> 27; words wrong by speaker 37.34 -> 37.06 and 21.84 -> 21.89 (28 Dec 2026).
 LIFT, TWICE = 0.5, 2
-ROOM = 16  # tokens written before what no open text can see any more is thrown out
+ROOM = 32  # tokens written before what no open text can see any more is thrown out
+ENDED = 0.25  # share of the clips that have ended before they are taken out too: each time the whole memory is copied
 
 
 def log_mel(line: np.ndarray, count: int, bank: np.ndarray, window: np.ndarray) -> np.ndarray:
@@ -107,6 +111,7 @@ class Beams:
         self.ended = sorted(self.ended, key=lambda e: -e[0])[:self.beams]
         going = [f for f in found if f[2] not in ENDS][:self.beams]
         if count == MOST or len(self.ended) == self.beams and going[0][0] / count <= self.ended[-1][0]:
+            self.open, self.places = [], []
             return []
         if self.names:
             self.places = [self.names.step(self.places[row], t)[0] for _, row, t in going]
@@ -123,7 +128,7 @@ class Beams:
 class Listener:
     """The listening half of these networks (NeMo's FastConformer): Bodhan's and SraVaani's."""
 
-    def __init__(self, layers: int, heads: int, kind: mx.Dtype = mx.float16):
+    def __init__(self, layers: int, heads: int, kind: mx.Dtype = HALF):
         mx.set_cache_limit(CACHE)
         self.kind, self.layers, self.heads, self.w = kind, layers, heads, {}
 
@@ -211,7 +216,7 @@ class Listener:
 class Reader(Listener):
     """Core or Flex from its folder of files; `code`: the folder with the tokenizer's Python (Core's)."""
 
-    def __init__(self, folder: Path, code: Path, kind: mx.Dtype = mx.float16):
+    def __init__(self, folder: Path, code: Path, kind: mx.Dtype = HALF):
         self.config = json.loads((folder / "config.json").read_text())
         super().__init__(self.config["encoder_layers"], self.config["encoder_attention_heads"], kind)
         spec = importlib.util.spec_from_file_location("bodhan_tokenizer", code / "tokenization_indic_canary.py")
@@ -220,7 +225,7 @@ class Reader(Listener):
         self.tokenizer = module.IndicCanaryTokenizer(str(folder / module.SPL_FILE), str(folder / module.MULTI_FILE))
         heard = mx.load(str(folder / "feature_extractor.safetensors"))
         self.bank, self.window = np.array(heard["fb"])[0], np.array(heard["window"])
-        self.put_all({name: value for name, value in mx.load(str(folder / "model.safetensors")).items() if value.dtype == mx.float32})  # read when it is used
+        self.put_all({name: value for name, value in mx.load(str(folder / "model.safetensors")).items() if mx.issubdtype(value.dtype, mx.floating)})  # read when it is used
 
     def tune(self, layers: dict[str, tuple[np.ndarray, np.ndarray]], strength: float) -> None:
         """Adds trained low-rank weights, {layer: (down, up)}. Nothing is changed when one does not fit."""
@@ -240,9 +245,9 @@ class Reader(Listener):
         return x.reshape(*x.shape[:2], heads, -1).swapaxes(1, 2)
 
     def crossed(self, states: mx.array) -> list[tuple[mx.array, mx.array]]:
-        """Per decoder layer, what its attention over the sound needs: the same for all texts of a clip."""
+        """Per decoder layer, what its attention over the sound needs: the same for all texts of a clip. In one piece in memory, so that it is read once for all of them."""
         names = [f"model.decoder.layers.{n}.second_sub_layer" for n in range(self.config["decoder_layers"])]
-        out = [tuple(self._split(self._linear(f"{name}.{part}", states)) for part in ("key_net", "value_net")) for name in names]
+        out = [tuple(mx.contiguous(self._split(self._linear(f"{name}.{part}", states))) for part in ("key_net", "value_net")) for name in names]
         mx.eval(out)
         return out
 
@@ -293,9 +298,10 @@ class Reader(Listener):
                                             for n in range(self.tokenizer.multi_size)])
         return Names([[first + n for n in ids] for ids in spelled], begins, lift)
 
-    def written(self, clips: list[np.ndarray], language: str, repeats: int = 0, beams: int = 1, names: Names | None = None) -> list[str]:
+    def written(self, clips: list[np.ndarray], language: str, repeats: int = 0, beams: int = 1, names: Names | None = None,
+                ended: Callable[[int, str], None] | None = None) -> list[str]:
         """What is said in several clips, numbers as digits and English as the model writes it. `repeats`: see bodhan.unstuck;
-        `beams`: how many texts are followed side by side; `names`: which to expect. The open texts of a clip are nearly the same, so each token is
+        `beams`: how many texts are followed side by side; `names`: which to expect; `ended` is told each clip's text once it is written. The open texts of a clip are nearly the same, so each token is
         kept once and a mask (`sees`) tells which of them belong to which text: nothing is copied when one text grows out of another."""
         prompt = self.tokenizer.encode_prompt(language, itn=True)
         parts = [self.encoded(clips[i:i + TOGETHER]) for i in range(0, len(clips), TOGETHER)]
@@ -309,6 +315,7 @@ class Reader(Listener):
         scores, kept = self._begun(prompt, len(clips), cross, apart)
         used = full = at  # tokens in the memory, and how many it has room for
         sees = np.ones((len(clips), 1, at), bool)  # (clip, text, token)
+        still = set(live)
         while True:
             scores = scores.reshape(len(live), -1, scores.shape[-1])
             ranked = scores
@@ -319,24 +326,28 @@ class Reader(Listener):
             top = mx.argpartition(-ranked, most, -1)[..., :most]
             likely = mx.take_along_axis(scores, top, -1)
             mx.eval(top, likely, kept)
-            grown = [texts[clip].grow(*row) for clip, *row in zip(live, np.array(likely), np.array(top))]
+            grown = [texts[clip].grow(*row) if texts[clip].open else [] for clip, *row in zip(live, np.array(likely), np.array(top))]
             stay = [place for place, rows in enumerate(grown) if rows]
+            for clip in still.difference(live[place] for place in stay) if ended else ():
+                still.remove(clip)
+                ended(clip, self.tokenizer.decode(texts[clip].best()))
             if not stay:
                 return [self.tokenizer.decode(text.best()) for text in texts]
-            sees, wide = np.stack([sees[place][grown[place]] for place in stay]), len(grown[stay[0]])
-            fewer, live = len(stay) < len(live), [live[place] for place in stay]
+            wide, fewer = len(grown[stay[0]]), len(stay) <= (1 - ENDED) * len(live)
             if fewer:
-                cross, apart = [(k[mx.array(stay)], v[mx.array(stay)]) for k, v in cross], apart[mx.array(stay)]
+                live, grown, sees, which = [live[place] for place in stay], [grown[place] for place in stay], sees[stay], mx.array(stay)
+                cross, apart = [(k[which], v[which]) for k, v in cross], apart[which]
+            sees = np.stack([row[rows] if rows else np.zeros((wide, used), bool) for row, rows in zip(sees, grown)])
             if fewer or used + wide > full:
                 seen = sees.any(1)
                 used = int(seen.sum(1).max())
                 full = used + ROOM * wide
                 order = np.argsort(~seen, axis=1, kind="stable")[:, :used]  # a clip's own first, in the order they were written
                 sees, pick = np.take_along_axis(sees, order[:, None], 2), mx.array(order)[:, None, :, None]
-                for pair in kept:
-                    pair[:] = [mx.pad(mx.take_along_axis(part[mx.array(stay)] if fewer else part, pick, 2), ((0, 0), (0, 0), (0, full - used), (0, 0))) for part in pair]
-                mx.eval(kept)
+                for n, pair in enumerate(kept):
+                    pair[:] = [mx.pad(mx.take_along_axis(part[which] if fewer else part, pick, 2), ((0, 0), (0, 0), (0, full - used), (0, 0))) for part in pair]
+                    mx.eval(pair, cross[n])  # one layer after the other: never twice the whole
             sees = np.concatenate([sees, np.broadcast_to(np.eye(wide, dtype=bool), (len(live), wide, wide))], 2)
-            tokens = mx.array([[said[-1] for _, said in texts[clip].open] for clip in live])
+            tokens = mx.array([[said[-1] for _, said in texts[clip].open] or [0] * wide for clip in live])
             scores = self._next(tokens, mx.array([at]), cross, apart, kept, used, mx.array(sees)[:, None])
             used, at = used + wide, at + 1

@@ -1,0 +1,23 @@
+name: check
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: uv run --no-project install.py
+      - run: cd / && "$(uv tool dir --bin)/mixscribe" selfcheck
+      - run: cd / && "$(uv tool dir --bin)/mixscribe" words "Kubernetes" "कुबेर नेटिस = Kubernetes"
+      - run: uv run --no-sync python -c "import mlx.core as mx, mixscribe.ready as r; print(mx.default_device(), r.computes_on(), r.system.ffmpeg())"
+      - run: uv run --no-sync python eval-scripts/any_computer.py

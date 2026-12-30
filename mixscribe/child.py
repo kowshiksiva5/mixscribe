@@ -2,12 +2,15 @@
 is needed soon is started early: it loads its model while the engine before it is still at work, and waits for its order."""
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
-import time
+from collections.abc import Callable
 from pathlib import Path
+
+from . import system
 
 
 class Helper:
@@ -15,7 +18,7 @@ class Helper:
 
     def __init__(self, module: str, *args: str):
         self.errors = tempfile.TemporaryFile("w+", errors="replace")  # not a pipe: a full one would stop the engine
-        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
+        env = {**os.environ, "MIXSCRIBE_PARENT": str(os.getpid()), "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
         self.process = subprocess.Popen([sys.executable, "-m", f"mixscribe.{module}", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.errors, text=True, env=env)
 
@@ -27,8 +30,26 @@ class Helper:
             pass  # it has stopped: answer() says why
         return self
 
-    def answer(self):
-        said, _ = self.process.communicate()
+    def answer(self, part: Callable | None = None):
+        """Its last line. `part` is given each line of JSON before that one, as it comes."""
+        if part:
+            try:
+                self.process.stdin.close()
+            except BrokenPipeError:
+                pass  # as in tell()
+            said = ""
+            for line in self.process.stdout:
+                try:
+                    before = json.loads(said)
+                except ValueError:  # nothing yet, or a line of some library's
+                    before = None
+                if before is not None:
+                    part(before)
+                said = line
+            self.process.wait()
+            self.process.stdout.close()
+        else:
+            said, _ = self.process.communicate()
         self.errors.seek(0)
         why = self.errors.read().strip()[-600:]
         self.errors.close()
@@ -47,15 +68,27 @@ def order():
     return json.loads(sys.stdin.readline() or sys.exit("no order came"))
 
 
+def orders() -> queue.Queue:
+    """In a Helper's process that is told more while it works: its orders as they come, None after the last."""
+    come = queue.Queue()
+
+    def listen():
+        for line in sys.stdin:
+            come.put(json.loads(line))
+        come.put(None)
+
+    threading.Thread(target=listen, daemon=True).start()
+    return come
+
+
 def stop_with_parent(every: float = 2.0) -> None:
-    """Ends this process once its parent has exited (the parent id changes when the system adopts the orphan)."""
-    parent = os.getppid()
-    if parent == 1:  # the run was gone before this engine got here: it would never see the id change
+    """Ends this process once the run that started it has ended."""
+    parent = int(os.environ.pop("MIXSCRIBE_PARENT", os.getppid()))  # by its number: in a container a run can be process 1
+    if not system.WINDOWS and os.getppid() != parent:  # gone before this engine got here
         sys.exit("the run that started this engine has ended")
 
     def watch():
-        while os.getppid() == parent:
-            time.sleep(every)
+        system.wait_for_end(parent, every)
         os._exit(1)
 
     threading.Thread(target=watch, daemon=True).start()

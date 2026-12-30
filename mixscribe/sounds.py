@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import system
+
 CODE_REPO = "https://github.com/fschmid56/PretrainedSED"
 CODE_REVISION = "1aa47e482f7e89904cba2338999345025d8b4e36"  # its Python code runs: pinned to the revision read on 22 Dec 2026
 FOLDER = Path.home() / ".cache" / "mixscribe-ext" / "beats"
@@ -89,6 +91,7 @@ def code_dir() -> Path:
     """The model's code at its pinned revision and its weights, fetched on first use (364 MB)."""
     repo, weights = FOLDER / "repo", FOLDER / "BEATs_strong_1.pt"
     if not (repo / ".git").exists():
+        system.may_fetch("the code of the sound model")
         FOLDER.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", CODE_REPO, str(repo)], check=True)
     head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -96,12 +99,13 @@ def code_dir() -> Path:
         subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", CODE_REVISION], check=True)
         subprocess.run(["git", "-C", str(repo), "checkout", "-q", CODE_REVISION], check=True)
     if not weights.exists():
+        system.may_fetch("the sound model")
         part = weights.with_suffix(".part")
         urllib.request.urlretrieve(WEIGHTS, part)
         if sha256(part.read_bytes()).hexdigest() != WEIGHTS_SHA256:
             part.unlink()
             raise RuntimeError("the sound model's download is damaged")
-        part.rename(weights)
+        part.replace(weights)
     return repo
 
 
@@ -130,10 +134,11 @@ def likelihoods(audio: np.ndarray, batch: int = 8, half: bool = True) -> np.ndar
 
     from . import weights
     from .audio import SR
+    from .device import HALF
     from .feelings import distances, gelu
     code_dir()
     mx.set_cache_limit(1 << 29)
-    kind = mx.float16 if half else mx.float32
+    kind = HALF if half else mx.float32
     w = {name.removeprefix("model.model."): mx.array(value) for name, value in weights.flat(weights.read(FOLDER / "BEATs_strong_1.pt")).items()}
     size, along = (w.pop(f"encoder.pos_conv.0.parametrizations.weight.original{n}") for n in (0, 1))
     w["encoder.pos_conv.0.weight"] = (size * along / mx.sqrt((along ** 2).sum((0, 1), keepdims=True))).transpose(0, 2, 1)  # MLX keeps channels last

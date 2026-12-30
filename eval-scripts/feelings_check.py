@@ -37,7 +37,7 @@ from mixscribe import feelings
 import mlx.core as mx
 with tempfile.TemporaryDirectory() as folder:
     out = Path(folder) / "out.json"; subprocess.run([str(bodhan_torch.python()), __file__, str(out)], check=True); want = json.loads(out.read_text())
-mx.set_default_device(mx.cpu); got = feelings.likelihoods(lambda: (sound(), STRETCHES), half=False)
+mx.set_default_device(mx.cpu); got = feelings.likelihoods(lambda wait: (sound(), STRETCHES, True), half=False)
 off = max(abs(got[n]["likely"][name] - share) for n, row in enumerate(want) for name, share in zip(feelings.NAMES, row))
 for n, row in enumerate(want): print([round(x, 3) for x in row], list(got[n]["likely"].values()))
 assert got[3]["likely"]["neutral"] == 1.0

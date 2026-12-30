@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from .system import ffmpeg
+
 SR = 16000
 # highpass removes rumble under the voice band; dynaudnorm evens out near and far speakers without pumping.
 FILTERS = {"raw": None, "hp": "highpass=f=110,dynaudnorm=f=250:g=15:p=0.9"}
@@ -19,11 +21,9 @@ NOISY_DB = 20.0
 
 def decode(src: Path, audio_filter: str | None = None) -> np.ndarray:
     """Any container ffmpeg reads -> mono float samples at SR."""
-    cmd = ["ffmpeg", "-v", "error", "-i", str(src), "-vn", "-ac", "1"] + (["-af", audio_filter] if audio_filter else [])
+    cmd = [ffmpeg(), "-v", "error", "-i", str(src), "-vn", "-ac", "1"] + (["-af", audio_filter] if audio_filter else [])
     try:
         done = subprocess.run(cmd + ["-ar", str(SR), "-f", "f32le", "-"], check=True, capture_output=True)
-    except FileNotFoundError:
-        raise SystemExit("ffmpeg is not installed: brew install ffmpeg") from None
     except subprocess.CalledProcessError as error:
         raise SystemExit(f"ffmpeg could not read {src.name}: {error.stderr.decode(errors='replace').strip()[-300:]}") from None
     return np.frombuffer(done.stdout, dtype=np.float32)

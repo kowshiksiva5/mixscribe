@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from . import weights
@@ -54,9 +55,9 @@ def tracks_reader(codes: list[str], names: list[str] = ()) -> Helper:
     return Helper("bodhan", "tracks", json.dumps(codes), json.dumps(names))
 
 
-def tracks_read(wav: Path, reader: Helper) -> dict:
-    """read_tracks() over the file tracks.write made."""
-    return reader.tell(str(wav)).answer()
+def tracks_read(wav: Path, reader: Helper, ended: Callable[[int, str], None]) -> dict:
+    """read_tracks() over the file tracks.write made. `ended` is told the number and the text of each clip as soon as it is written."""
+    return reader.tell(str(wav)).answer(lambda part: ended(*part))
 
 
 def spread(text: str, a: int, b: int) -> list[dict]:
@@ -191,9 +192,9 @@ def spoken_in(core, clips: list, told: list[str | None], codes: list[str]) -> li
     return [language if certainty >= SURE else told[n] or usual or language for n, (language, certainty) in sorted(found.items())]
 
 
-def read_tracks(asked, codes: list[str], names: list[str] = ()) -> dict:
+def read_tracks(asked, codes: list[str], names: list[str] = (), ended: Callable[[int, str], None] | None = None) -> dict:
     """People's own tracks (tracks.cut), each clip read once by the trained reader of its language: 'texts', 'languages'.
-    `asked` gives the clips, and the language SraVaani heard in each, once the first model is there."""
+    `asked` gives the clips, and the language SraVaani heard in each, once the first model is there; `ended` is told each clip's text at once."""
     asr = load(codes[0] in FLEX_DECODES if len(codes) == 1 else False)
     clips, told = asked()
     spoken = [codes[0]] * len(clips) if len(codes) == 1 else spoken_in(asr, clips, told, codes)
@@ -209,7 +210,9 @@ def read_tracks(asked, codes: list[str], names: list[str] = ()) -> dict:
         for language in sorted({spoken[n] for *_, n in mine}):
             tuned(asr, "hi-spelling.pt" if language == "hi" else f"{language}.pt", trained, failed)
             for group in batches([w for w in mine if spoken[w[2]] == language], BEAM_BATCH):
-                said |= dict(zip((n for *_, n in group), asr.written([clips[n] for *_, n in group], language, REPEATS, BEAMS, asr.names(names))))
+                numbers = [n for *_, n in group]
+                told_of = ended and (lambda clip, text, numbers=numbers: ended(numbers[clip], text))
+                said |= dict(zip(numbers, asr.written([clips[n] for n in numbers], language, REPEATS, BEAMS, asr.names(names), told_of)))
     return {"texts": [said[n] for n in range(len(clips))], "languages": spoken, "trained": trained, "failed": failed}
 
 
@@ -223,7 +226,7 @@ if __name__ == "__main__":  # python -m mixscribe.bodhan <wav> <["te", "hi"]> <[
         def asked():
             wav = Path(order())
             return tracks.read(wav), [row.get("told") for row in json.loads(wav.with_suffix(".json").read_text())]
-        print(json.dumps(read_tracks(asked, json.loads(sys.argv[2]), json.loads(sys.argv[3])), ensure_ascii=False))
+        print(json.dumps(read_tracks(asked, json.loads(sys.argv[2]), json.loads(sys.argv[3]), lambda clip, text: print(json.dumps([clip, text]), flush=True)), ensure_ascii=False))
         sys.exit()
     voices = []
     if sys.argv[4]:

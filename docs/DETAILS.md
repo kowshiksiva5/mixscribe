@@ -7,14 +7,14 @@ Commit ids here and in the experiment log are from the private working copy this
 
 | | Person by person | The whole room (`--full`) |
 |---|---|---|
-| When | Hindi, Telugu and English talk, with [our trained files](#our-own-training) in place: the normal way there | `--full`, any other language, or no trained files |
-| Who writes | Bodhan, trained, one reading | a vote of Nemotron 30B, Bodhan and SraVaani |
-| Memory at peak | 6 to 8.5 GB | 26 to 28.5 GB |
+| When | Hindi, Telugu and English talk: the normal way since 30 Dec 2026 also without [our trained files](#our-own-training) | `--full`, or any other language |
+| Who writes | Bodhan, one reading | a vote of Nemotron 30B, Bodhan and SraVaani |
+| Memory at peak | 5 to 8.5 GB | 26 to 28.5 GB |
 | Words wrong by speaker, 15 calls that chose nothing about this way of reading | **22.6 %** (Telugu 39.5, Hindi 16.0) | 29.8 % (Telugu 51.3, Hindi 21.3) |
 
 **Person by person** (28 Dec 2026). Steps 1 to 3, the sounds and the feelings are the same as below. Then every person's talk is cut out of the
 recording by the speaker marks; where two talk at once, the clip comes from the voice splitter. SraVaani reads each clip for word times
-and changes of language, Bodhan with our training reads each clip once,
+and changes of language, Bodhan (with our training, where the files are in place) reads each clip once,
 weighing five possible texts side by side, and writes the text. The words go back to their place in time, turn by turn.
 What Bodhan wrote three times in a row it cannot write once more: people's own tracks hold much hesitation, and it could repeat a dot or a
 word without end. If a track cannot be read, the draft of the whole room (step 4) is the result, still without the 30B model.
@@ -41,7 +41,18 @@ Morning of 29 Dec, again old and new on a busy Mac:
 | 25 minutes, noisy | 76 s | 52 s | 7.5 GB | 8.0 GB | 18.1 | 17.9 |
 | 32 minutes, a meeting with 10 minutes of talk at once | 161 s | 102 s | 7.8 GB | 8.3 GB | | |
 
-On the 28 tuning calls named below, words wrong by speaker went from 37.34 to 37.21 (Telugu) and from 21.84 to 21.94 (Hindi): no change that means anything. What saves the time: every engine loads while
+Afternoon of 30 Dec, old and new in turns, the Mac far busier than on both days before (load 20 to 95): Bodhan no longer copies its memory of written words each time a clip ends; SraVaani and the
+sounds start sooner; most of the feelings are judged on the Neural Engine while Bodhan writes.
+
+| Recording | Before | Now | Memory before | Memory now | Words |
+|---|---|---|---|---|---|
+| 10 minutes, a Hindi call | 43 s | 43 s | 7.3 GB | 7.0 GB | 1,614 of 1,614 the same |
+| 16 minutes, a Telugu call | 50 s | 47 s | 7.4 GB | 6.9 GB | 2,518 of 2,518 the same |
+| 25 minutes, clean | 45 s | 39 s | 7.3 GB | 7.4 GB | 2,593 of 2,596 the same; word error 18.5 and 18.5 |
+| 25 minutes, noisy | 60 s | 53 s | 7.4 GB | 7.6 GB | a few differ, in the mumble behind the talk; word error 23.3 and 23.0 |
+| 32 minutes, a meeting | 72 s | 67 s | 7.6 GB | 7.5 GB | 4,916 of 4,916 the same |
+
+On the 28 tuning calls named below, words wrong by speaker went on 29 Dec from 37.34 to 37.21 (Telugu) and from 21.84 to 21.94 (Hindi), and with the faster writing of 30 Dec to 37.25 and 21.97: no change that means anything. What saves the time: every engine loads while
 the one before it is at work (`child.Helper`); SraVaani's writing half and the sounds model run without torch, many clips side by side; Bodhan's trained files are read in 0.4 s
 instead of 4; Core names a clip's language from 8 seconds of it; the splitter works in half precision with its attention weights computed once.
 
@@ -102,7 +113,7 @@ check 38.5 / 22.5, now 37.4 / 21.8. No unused recordings were left to confirm th
    third full decode runs instead.
 9. **Feelings**: an emotion model judges the voice of each finished turn, not its words. A turn is marked only when one
    feeling is likely enough. These are guesses: on real talk only "happy" could be tested (it marked 64% of the turns with a
-   laugh and 8% of the others); the other feelings were tested on acted clips only.
+   laugh and 8% of the others; person by person, on the 28 tuning calls named below, 48% and 5%); the other feelings were tested on acted clips only.
 10. **Out**: `transcript.html` (one page with the recording inside: a line per speaker over time, tap a word to hear it, up to
    ten places to check first; it opens on a phone without anything else), `transcript.md` (*word* = heard by one decode only; "Check these by ear" lists what never settled, with
    what the second engine heard there; "Not in this transcript" names any step that could not run), `transcript.json` (words, blocks, sounds, feelings, receipt), `transcript.srt`, and `work/`
@@ -193,7 +204,13 @@ minority reading. Before quoting a word the decodes split on, run `focus` on tha
 
 ## Names and jargon
 
-`--terms` and `~/.config/mixscribe/names.txt` (one a line) tell the reader of people's own tracks what to expect. The list is a tree of word pieces: a text
+`dictionary.py` keeps your own words in `~/.config/mixscribe/names.txt`, one a line: `Kubernetes` is expected in every recording, `kuber netis = Kubernetes` also says how it
+once came out and is put right wherever it comes out so again. `mixscribe fix` writes the corrections of one recording into its folder (`fixes.txt`) and renders the
+transcript anew without any model. What it learns for later: the pair, when the wrong words are nobody's everyday words; only the right word, when it is a name; nothing, when both are
+everyday words (word counts from [wordfreq](https://github.com/rspeer/wordfreq), 3.5 on its Zipf scale and above; Telugu has no counts there, so a Telugu word is taken as an everyday one). A corrected word keeps
+what it was in `transcript.json` ("was").
+
+`--terms` and the dictionary tell the reader of people's own tracks what to expect. The list is a tree of word pieces: a text
 that spells a listed name gets a small push with every piece, and loses all of it when the word turns out to be another one (method:
 [whisper-ctc-trie-biasing](https://github.com/hannan72/whisper-ctc-trie-biasing), MIT). Measured on the 28 tuning calls with lists of 100 names, a call's own names
 among names from other calls; the strength was chosen on the same calls: Telugu 212 of 334 spoken names written right without the list, 273 with it, and about 11 more
@@ -247,18 +264,48 @@ words, and every step here counts words.
 
 ## Setup, memory and time
 
-Bodhan's two models are gated: accept their terms once at huggingface.co/bodhan-ai/indic-transcribe-core and
-huggingface.co/bodhan-ai/indic-transcribe-flex with the account your Hugging Face token belongs to. If
-it cannot run, mixscribe says why and goes on without it. It runs on MLX here (`bodhan_mlx.py`), held number for number against the
-released torch code by `eval-scripts/bodhan_mlx_check.py`; only that check and the training scripts still need the torch environment
-`eval-scripts/bodhan_torch.py` makes (`~/.cache/mixscribe-ext/bodhan-venv`, about 1 GB).
+`install.py` makes `.venv` from `uv.lock`, the exact package versions the numbers here were measured with, and picks the build of
+[MLX](https://github.com/ml-explore/mlx) for the computer: Apple's graphics chip, an NVIDIA card on Linux (`mlx-cuda-12`, driver 550 or newer) or the processor
+(`mlx-cpu`; Linux needs glibc 2.35, so Ubuntu 22.04 or later). A command `mixscribe` that belongs to something else is left alone. Nothing runs on torch: a package of ours names it for a conversion that is never done here, so
+the install leaves it out. ffmpeg is taken from the system, else from the package `imageio-ffmpeg`.
 
-After that the models are read from the local Hugging Face cache and the network is not used. Two small models
-are fetched only when a recording needs them (0.2 GB each): the noise filter for a noisy one, the voice splitter for one in which people
-talk at once. Run the first of each with `HF_HUB_OFFLINE=0` in front too. `requirements.lock.txt` lists the exact package
-versions the numbers here were measured with. Install from it. Since 29 Dec 2026 nothing in the app itself runs on torch.
+`mixscribe setup` is the only step that uses the network. SraVaani and Bodhan's two models are gated: their makers want you to accept the terms once, with
+the account your Hugging Face token belongs to. Setup says which are missing, fetches about 15 GB, and with `--full` another 24 GB: the 30B model, which other languages and talk in English
+alone need too, and a Hindi reader for Hindi beside other languages. After that the models
+are read from the local Hugging Face cache. If one cannot run, mixscribe says why and goes on without it.
 
-Apple Silicon with 64 GB of memory: a run peaks at 26 to 28.5 GB, counting the engines that run as processes of their
+Bodhan runs on MLX here (`bodhan_mlx.py`), held number for number against the released torch code by `eval-scripts/bodhan_mlx_check.py`; only that check and
+the training scripts still need the torch environment `eval-scripts/bodhan_torch.py` makes (`~/.cache/mixscribe-ext/bodhan-venv`, about 1 GB).
+
+**On a processor** (Linux and Windows without NVIDIA) MLX lacks two things, and `processor.py` brings them: its Linux package has the plain reference BLAS, so
+matrix products go to the OpenBLAS inside scipy's package (13.8 s became 0.2 s), and exp, softmax and erf go through numpy and scipy (4 to 6 times faster). It also
+switches off MLX's compile, which wants a C++ compiler on the machine. If any of this does not fit a system, the text is the same and only slower.
+**On a Mac's Neural Engine** (`neural.py`): MLX fills the graphics chip and leaves this engine idle. Part of the feelings model runs there: Bodhan tells the text of every clip
+the moment it ends, and turns that nothing unread can still change are judged at once, while Bodhan writes on. What is left after the text goes to the graphics chip. ONNX Runtime brings the
+model there; the file it wants is written straight from the published weights, no other package is needed. The engine counts in half precision only and not every step survives that: the
+first layers, which turn sound into frames, and the last two of 24 stay on the graphics chip. `mixscribe setup` prepares it, about 20 seconds and 0.6 GB (macOS keeps as much again in a cache
+of its own), and holds it against the graphics chip on a made-up voice: 1 % apart here, and where it is more than 3 % the engine is not used. After every new macOS it does so again. With and
+without the engine, five recordings gave the same transcript line for line, feelings included; no share moved by more than 0.02. It saves about 2 seconds a recording (two runs each of the
+25-minute file and the Telugu call, in turns: 39 s against 41 and 43 s against 46). `MIXSCRIBE_DEVICE=cpu` leaves it out too.
+
+On NVIDIA, MLX compiles small programs at run time with CUDA's headers; the install brings them (`nvidia-cuda-runtime-cu12`), because those of the machine can be of
+another version.
+
+**The same words on other systems?** Nearly. A graphics chip computes in half precision, a processor in full, and where a word was a close call it can fall the other
+way. One minute each of two real conversations, a fresh install, the Mac's graphics chip against its processor: Telugu 129 of 129 words the same; Hindi 230 of 238, the
+other 8 nearly all in one place, where two people begin to talk at once. Whole runs on Linux against the Mac, the same two minutes: NVIDIA T4 123 of 129 and
+237 of 238; processor 129 of 129 and 230 of 238 (30 Dec 2026).
+
+To see for yourself that nothing leaves the Mac, run it with the network blocked by macOS:
+
+```bash
+sandbox-exec -p '(version 1)(allow default)(deny network*)' mixscribe call.m4a
+```
+
+Checked on 30 Dec 2026 with the 25-minute mixed file, read person by person: the same 2,596 words as without the block.
+The vote with the 30B model (`--full`) was not run this way.
+
+With the 30B model (`--full`), Apple silicon with 64 GB of memory: a run peaks at 26 to 28.5 GB, counting the engines that run as processes of their
 own (eighteen whole runs, 3 seconds to 2 hours 9 minutes, in six languages; the version before this one peaked at 44 GB).
 Time: about a third of the recording's length on recordings of 25 minutes or more (M4 Max; 40 minutes for the two-hour file),
 half a minute to two minutes for a short clip. When the run ends, or is stopped or killed, those processes end with it. Run one recording at a time.
@@ -307,7 +354,8 @@ No audio is in this repository.
 - `mixscribe/`: `cli.py` (the command and the auto-scaling loop), `pipeline.py` (decoding plans, retiming, the vote),
   `engines.py`, `bodhan.py` and `bodhan_mlx.py` (Bodhan), `child.py` (child engines end with the run), `audio.py`, `denoise.py` (MossFormer2 copy for noisy rooms), `voices.py` (two people at once), `speakers.py`, `sounds.py`
   (sounds that are not words), `feelings.py` (how a speaker sounds), `text.py`,
-  `page.py` and `page.html` (the page), `finder.py` (the right-click entry), `selfcheck.py`.
+  `dictionary.py` (your words and corrections),
+  `page.py` and `page.html` (the page), `ready.py` (`mixscribe setup`), `system.py` (what differs between macOS, Linux and Windows), `device.py`, `processor.py` and `neural.py` (what it computes on), `finder.py` (the right-click entry on a Mac), `selfcheck.py`.
 - `eval-data/`: the test clips and their reference texts. `eval-scripts/`: the scorers and experiments
   (`truth.py`, `rebuild.py` to recombine cached decodes, `build_long.py` to rebuild the test files).
 - `eval-data/screen/LOG.md`: the experiment log, with everything that was tried and dropped.
