@@ -32,4 +32,4 @@ build-backend = "setuptools.build_meta"
 packages = ["mixscribe"]
 
 [tool.setuptools.package-data]
-mixscribe = ["page.html"]
+mixscribe = ["page.html", "sounds.txt"]

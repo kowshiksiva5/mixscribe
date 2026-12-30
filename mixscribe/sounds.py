@@ -4,19 +4,19 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 
-from . import system
+from . import small
 
-CODE_REPO = "https://github.com/fschmid56/PretrainedSED"
-CODE_REVISION = "1aa47e482f7e89904cba2338999345025d8b4e36"  # its Python code runs: pinned to the revision read on 22 Dec 2026
-FOLDER = Path.home() / ".cache" / "mixscribe-ext" / "beats"
+MODEL = "beats"
 WEIGHTS = "https://github.com/fschmid56/PretrainedSED/releases/download/v0.0.1/BEATs_strong_1.pt"
 WEIGHTS_SHA256 = "db13a79ae90a0cfd0f9911a6a1d8cdb89324322bee642dcfe32de022123b8b54"
+EARLIER = Path.home() / ".cache/mixscribe-ext/beats/BEATs_strong_1.pt"  # where versions before 30 Dec 2026 keep the download
 PIECE = 10.0  # seconds: the length it was trained on
 FRAMES = 250  # answers per piece, one every 40 ms
 CLASSES = 447
@@ -87,26 +87,17 @@ def spans(likely: np.ndarray, step: float, threshold: float = LIKELY, gap: float
     return [(round(a * step, 2), round(b * step, 2), round(float(likely[a:b].max()), 2)) for a, b in out if (b - a) * step >= SHORTEST]
 
 
-def code_dir() -> Path:
-    """The model's code at its pinned revision and its weights, fetched on first use (364 MB)."""
-    repo, weights = FOLDER / "repo", FOLDER / "BEATs_strong_1.pt"
-    if not (repo / ".git").exists():
-        system.may_fetch("the code of the sound model")
-        FOLDER.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", "-q", CODE_REPO, str(repo)], check=True)
-    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    if head != CODE_REVISION:
-        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", CODE_REVISION], check=True)
-        subprocess.run(["git", "-C", str(repo), "checkout", "-q", CODE_REVISION], check=True)
-    if not weights.exists():
-        system.may_fetch("the sound model")
-        part = weights.with_suffix(".part")
-        urllib.request.urlretrieve(WEIGHTS, part)
-        if sha256(part.read_bytes()).hexdigest() != WEIGHTS_SHA256:
-            part.unlink()
+def fetch() -> None:
+    """The small copy of the published weights (364 MB, made once)."""
+    if small.copy_of(MODEL).exists():
+        return
+    with tempfile.TemporaryDirectory() as passing:
+        published = EARLIER if EARLIER.exists() else Path(passing) / "BEATs_strong_1.pt"
+        if published != EARLIER:
+            urllib.request.urlretrieve(WEIGHTS, published)
+        if sha256(published.read_bytes()).hexdigest() != WEIGHTS_SHA256:
             raise RuntimeError("the sound model's download is damaged")
-        part.replace(weights)
-    return repo
+        small.make(MODEL, published)
 
 
 def mel(pieces: np.ndarray) -> np.ndarray:
@@ -128,18 +119,21 @@ def mel(pieces: np.ndarray) -> np.ndarray:
 
 
 def likelihoods(audio: np.ndarray, batch: int = 8, half: bool = True) -> np.ndarray:
-    """[frames, classes]: how likely each AudioSet class is, every 40 ms. BEATs written out for MLX (eval-scripts/sounds_check.py
-    holds it against its own torch code): patches of the spectrum, 12 layers, one linear layer on top."""
+    """[frames, classes]: how likely each AudioSet class is, every 40 ms. BEATs written out for MLX (held
+    against its own torch code on 29 Dec 2026: the same to 1e-6): patches of the spectrum, 12 layers, one linear layer on top."""
     import mlx.core as mx
 
-    from . import weights
     from .audio import SR
     from .device import HALF
     from .feelings import distances, gelu
-    code_dir()
+    folder = small.copy_of(MODEL)
+    if not folder.exists():
+        if not EARLIER.exists():
+            raise RuntimeError("the sound model is not on this computer yet: run mixscribe setup")
+        fetch()
     mx.set_cache_limit(1 << 29)
     kind = HALF if half else mx.float32
-    w = {name.removeprefix("model.model."): mx.array(value) for name, value in weights.flat(weights.read(FOLDER / "BEATs_strong_1.pt")).items()}
+    w = {name.removeprefix("model.model."): mx.array(value) for name, value in small.read(folder / small.WEIGHTS).items()}
     size, along = (w.pop(f"encoder.pos_conv.0.parametrizations.weight.original{n}") for n in (0, 1))
     w["encoder.pos_conv.0.weight"] = (size * along / mx.sqrt((along ** 2).sum((0, 1), keepdims=True))).transpose(0, 2, 1)  # MLX keeps channels last
     w["patch_embedding.weight"] = w["patch_embedding.weight"].transpose(0, 2, 3, 1)
@@ -211,6 +205,5 @@ if __name__ == "__main__":  # python -m mixscribe.sounds <wav> <out.json> [likel
     found = muted(likelihoods(audio), audio)
     if len(sys.argv) > 3:
         np.save(sys.argv[3], found.astype(np.float16))
-    sys.path.insert(0, str(code_dir()))
-    from data_util.audioset_classes import as_strong_train_classes
-    Path(sys.argv[2]).write_text(json.dumps(named(found, as_strong_train_classes)))
+    classes = Path(__file__).with_suffix(".txt").read_text().splitlines()  # PretrainedSED's names, in its order
+    Path(sys.argv[2]).write_text(json.dumps(named(found, classes)))

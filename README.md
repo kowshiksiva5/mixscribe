@@ -37,14 +37,14 @@ flowchart TD
     F --> O["Transcript"]
 ```
 
-1. **Listen.** Set the level, find who talks when (Nemotron Diarization) and which languages are spoken (Whisper large-v3).
+1. **Listen.** Set the level, find who talks when (Nemotron Diarization).
 2. **Take apart.** Cut every person's talk out of the recording. Where two talk at once, MossFormer2 takes the voices apart.
-3. **Read.** SraVaani gives each word its time. Bodhan writes the text and expects the words of your dictionary.
+3. **Read.** SraVaani gives each word its time. Bodhan tells Hindi from Telugu turn by turn, writes the text and expects the words of your dictionary.
 4. **Put together.** The words go back to their place, turn by turn. WavLM guesses how each speaker sounds. What nobody could write is listed in the receipt
    (`transcript.json`), so nothing goes missing in silence.
 
 Each model runs in a process of its own and is gone when its part is done: 5 to 8.5 GB of memory. Every engine is an MLX program, so the same code runs on Apple's graphics
-chip, an NVIDIA card or a plain processor. On a Mac most of the feelings model runs on the Neural Engine, through ONNX Runtime, while the text is still being written. `--full` is another way for other languages: a 30B model reads the whole room and all engines vote (28 GB, Mac only so far).
+chip, an NVIDIA card or a plain processor. `mixscribe setup --neural` also puts most of the feelings model on a Mac's Neural Engine: two seconds less a recording for 1.1 GB. `--full` is another way for other languages: a 30B model reads the whole room and all engines vote (28 GB, Mac only so far).
 
 Every step in full: [docs/DETAILS.md](docs/DETAILS.md).
 
@@ -59,7 +59,8 @@ online meetings, meetings in a room, YouTube); lower is better:
 | With two small files we trained ourselves ([not published](docs/DETAILS.md#our-own-training)) | 22.0% | 37.2% |
 | `--full`, the 30B model and the vote, also with our files | 28.3% | 46.1% |
 
-These 28 calls helped to choose settings, so take the numbers as a comparison, not as a promise. This talk is hard: many of the wrong words lie where people talk
+These 28 calls helped to choose settings, so take the numbers as a comparison, not as a promise. They were measured with the models as published; the
+small copies that setup makes cost about 0.2 more wrong words in 100. This talk is hard: many of the wrong words lie where people talk
 at the same time. An English word is right in either script. On clear read sentences that mix the languages about 13% of the words are wrong with our files.
 
 In a blind test of 30 Dec 2026 on 17 of these calls (with our files, against Bodhan's models alone; two judges, names hidden) mixscribe lost far fewer
@@ -75,7 +76,7 @@ Know before you rely on it:
 
 ## Install
 
-Needs [uv](https://docs.astral.sh/uv/), git and 20 GB of disk. Nothing else: uv brings Python, and ffmpeg comes along.
+Needs [uv](https://docs.astral.sh/uv/), git and 10 GB of free disk for the setup, which keeps about 4 GB of it: it fetches the models one by one, packs each into a small copy and lets go of the big one. Nothing else: uv brings Python, and ffmpeg comes along.
 
 ```bash
 git clone https://github.com/kowshiksiva5/mixscribe.git
@@ -88,7 +89,7 @@ Three of the models are free but want you to agree to their makers' terms first.
 
 | Computer | It computes on | Tested |
 |---|---|---|
-| Mac with Apple silicon | its graphics chip and its Neural Engine | M4 Max: 25 minutes of talk in half a minute to a minute, 8 GB |
+| Mac with Apple silicon | its graphics chip | M4 Max: 25 minutes of talk in half a minute to a minute, 8 GB |
 | Linux | an NVIDIA card (driver 550 or newer), else the processor | whole transcripts on both. NVIDIA T4: about a minute for a minute of talk, the first run a few minutes more while it prepares for the card. Four older processor cores: 8 minutes for a minute of Hindi, 29 for Telugu |
 | Windows | the processor (NVIDIA publishes two libraries it would need for Linux only) | no whole transcript yet. [GitHub's check](.github/workflows/check.yml) installs it there and runs the built-in checks and one of the models |
 

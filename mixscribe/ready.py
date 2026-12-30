@@ -9,20 +9,18 @@ import mlx.core as mx
 from huggingface_hub import auth_check, snapshot_download
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
-from . import bodhan, denoise, engines, feelings, neural, sounds, speakers, sravaani, system, voices
+from . import bodhan, denoise, engines, feelings, neural, small, sounds, speakers, sravaani, system, voices
 
-# (what it does, repository, revision, what of it is needed)
-MODELS = [
-    ("who talks when", speakers.MODEL, None, {}),
-    ("which language", engines.WHISPER, None, {}),
-    ("word times", sravaani.MODEL, sravaani.REVISION, {}),
-    ("Hindi", bodhan.BODHAN, bodhan.BODHAN_REVISION, {"ignore_patterns": ["nemo/*"]}),
-    ("Telugu", bodhan.FLEX, bodhan.FLEX_REVISION, {"allow_patterns": bodhan.FLEX_FILES}),
-    ("two voices at once", voices.WEIGHTS, voices.WEIGHTS_REVISION, {"allow_patterns": ["model_fp32.safetensors"]}),
-    ("feelings", feelings.MODEL, feelings.REVISION, {"allow_patterns": ["model.safetensors", "*.json"]}),
-    ("noisy rooms", denoise.WEIGHTS, denoise.WEIGHTS_REVISION, {"allow_patterns": ["model_fp32.safetensors", "*.json"]}),
+# (what it does, repository, revision, its weights there, what else of it is needed, bits a number in the small copy)
+SMALL = [
+    ("word times", sravaani.MODEL, sravaani.REVISION, sravaani.PUBLISHED, {}, small.BITS),
+    ("Hindi", bodhan.BODHAN, bodhan.BODHAN_REVISION, small.WEIGHTS, {"ignore_patterns": ["nemo/*"]}, small.BITS),
+    ("Telugu", bodhan.FLEX, bodhan.FLEX_REVISION, small.WEIGHTS, {"allow_patterns": bodhan.FLEX_FILES}, small.BITS),
+    ("feelings", feelings.MODEL, feelings.REVISION, small.WEIGHTS, {"allow_patterns": [small.WEIGHTS, "*.json"]}, small.BITS),
+    ("two voices at once", voices.WEIGHTS, voices.WEIGHTS_REVISION, voices.PUBLISHED, {"allow_patterns": [voices.PUBLISHED]}, 16),
 ]
-FULL = [("the 30B model", engines.NEMOTRON, None, {}), ("Hindi beside other languages", engines.HINGLISH, None, {})]
+NOISE = ("noisy rooms", denoise.WEIGHTS, denoise.WEIGHTS_REVISION, denoise.PUBLISHED, {"allow_patterns": [denoise.PUBLISHED, "*.json"]}, 16)  # only the 30B model's way uses it
+FULL = [("the 30B model", engines.NEMOTRON), ("which language", engines.WHISPER), ("Hindi beside other languages", engines.HINGLISH)]
 
 
 def computes_on() -> str:
@@ -31,9 +29,9 @@ def computes_on() -> str:
     return "Apple's graphics chip" if mx.metal.is_available() else "the NVIDIA card"
 
 
-def main(full: bool) -> int:
+def main(full: bool, engine: bool) -> int:
     print(f"computes on     {computes_on()}")
-    missing = [] if shutil.which("git") else ["git, which fetches the code of three models: https://git-scm.com"]
+    missing = [] if shutil.which("git") else ["git, which fetches the code of two models: https://git-scm.com"]
     try:
         print(f"ffmpeg          {system.ffmpeg()}")
     except SystemExit as why:
@@ -54,14 +52,20 @@ def main(full: bool) -> int:
     if missing:
         print("\nStill needed, then run mixscribe setup again:\n" + "\n".join(f"  - {what}" for what in missing))
         return 1
-    for what, repo, revision, part in [*MODELS, *(FULL if full else [])]:
+    print(f"model           who talks when ({speakers.MODEL})", flush=True)
+    snapshot_download(speakers.MODEL)
+    for what, repo, revision, published, part, bits in SMALL + [NOISE] * full:
         print(f"model           {what} ({repo})", flush=True)
-        snapshot_download(repo, revision=revision, **part)
+        small.fetch(repo, revision, published, bits, **part)
     print("model           sounds that are not words", flush=True)
-    sounds.code_dir()
+    sounds.fetch()
     denoise.code_dir(voices.CODE_REPO, voices.CODE_REVISION, voices.CODE_DIR)
-    denoise.code_dir()
-    if neural.THERE:
+    if full:
+        denoise.code_dir()
+    for what, repo in FULL if full else []:
+        print(f"model           {what} ({repo})", flush=True)
+        snapshot_download(repo)
+    if engine and neural.THERE:
         print("model           feelings, prepared for this Mac's Neural Engine", flush=True)
         try:
             feelings.prepare()
@@ -72,4 +76,4 @@ def main(full: bool) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main("--full" in sys.argv))
+    sys.exit(main("--full" in sys.argv, "--neural" in sys.argv))

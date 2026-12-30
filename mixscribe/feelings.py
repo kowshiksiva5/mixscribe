@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import neural
+from . import neural, small
 from .child import Helper
 
 # WavLM large trained on the acted-out and podcast speech of the Odyssey 2024 emotion challenge (MIT licence, 1.3 GB)
@@ -47,8 +47,8 @@ def pieces(turns: list[dict]) -> list[list[float]]:
 
 
 def prepare() -> None:
-    """Has the Neural Engine ready before the first recording."""
-    Helper("feelings").tell([None, [], True]).answer()
+    """Has the Neural Engine ready before the first recording; without this it is not used."""
+    Helper("feelings", "prepare").tell([None, [], True]).answer()
 
 
 def feeling(kept: list[dict], start: float, end: float) -> str | None:
@@ -148,12 +148,11 @@ def likelihoods(asked, half: bool = True, engine: bool = True) -> list[dict]:
     `asked(wait)` gives (sound, stretches, whether those are all), or None when nothing has come and it shall not wait. What comes before all are known
     goes to the Neural Engine; the graphics chip does the rest."""
     import mlx.core as mx
-    from huggingface_hub import hf_hub_download
 
     from .audio import SR
     from .device import HALF
     mx.set_cache_limit(1 << 29)
-    w = {name.removeprefix("ssl_model."): value for name, value in mx.load(hf_hub_download(MODEL, "model.safetensors", revision=REVISION)).items()}
+    w = {name.removeprefix("ssl_model."): value for name, value in small.read(small.folder(MODEL, REVISION, allow_patterns=[small.WEIGHTS]) / small.WEIGHTS).items()}
     size, along = w.pop("encoder.pos_conv_embed.conv.weight_g"), w.pop("encoder.pos_conv_embed.conv.weight_v")
     w["encoder.pos_conv_embed.conv.weight"] = size * along / mx.sqrt((along ** 2).sum((0, 1), keepdims=True))
     w = {name: value.transpose(0, 2, 1) if name.endswith("conv.weight") else value for name, value in w.items()}  # MLX keeps channels last
@@ -282,4 +281,4 @@ if __name__ == "__main__":  # python -m mixscribe.feelings, then its orders: [wa
         if wav not in sounds:
             sounds[wav] = load(Path(wav))
         return sounds[wav], stretches, whole
-    print(json.dumps(likelihoods(asked, engine="chip" not in sys.argv)))
+    print(json.dumps(likelihoods(asked, engine="prepare" in sys.argv or "chip" not in sys.argv and neural.proven(ENGINE))))

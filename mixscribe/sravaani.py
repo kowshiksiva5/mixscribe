@@ -14,6 +14,7 @@ from .text import script_runs
 
 MODEL = "ARTPARK-IISc/SraVaani-1.5"
 REVISION = "5b421b22c0476987a216619b3705981d294826ad"  # its list of scripts is Python code: pinned to the revision read on 18 Dec 2026
+PUBLISHED = "model-asr.fp16.ts"
 # Penalty on its "say nothing" choice: on fast conversation it drops words (DiarBench tuning, first 5 min of telugu_057,
 # hindi_047, hindi_076: pooled strict CER 53.7 at 0, 49.9 at 1, 47.9 at 2, 47.4 at 3; words kept 52% -> 64% at 2).
 BLANK_PENALTY = 2.0
@@ -28,23 +29,22 @@ class Sravaani:
     def __init__(self):
         import mlx.core as mx
         import sentencepiece
-        from huggingface_hub import snapshot_download
 
-        from . import weights
+        from . import small, weights
         from .bodhan_mlx import Listener
         mx.set_cache_limit(1 << 28)
-        folder = Path(snapshot_download(MODEL, revision=REVISION))
+        folder = small.folder(MODEL, REVISION)
         spec = importlib.util.spec_from_file_location("sravaani_scripts", folder / "language_restriction.py")
         self.scripts = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.scripts)
         self.pieces = sentencepiece.SentencePieceProcessor(model_file=str(folder / "tokenizer.model"))
         sound = weights.read(folder / "preproc.pt")
         self.bank, self.window = sound["fb"][0], sound["window"]
-        all_of_it = weights.flat(weights.read(folder / "model-asr.fp16.ts"))
+        all_of_it = small.read(small.file(folder, PUBLISHED))
         self.ears = Listener(17, 8)
         self.ears.put_all({f"model.{name}": mx.array(value) for name, value in all_of_it.items()
                            if name.startswith("encoder.") and not name.endswith(("num_batches_tracked", "pos_enc.pe"))})
-        self.w = {name.removeprefix("decoder_joint.").removeprefix("decoder.prediction.").removeprefix("dec_rnn.lstm."): value.astype(np.float32)
+        self.w = {name.removeprefix("decoder_joint.").removeprefix("decoder.prediction.").removeprefix("dec_rnn.lstm."): np.array(value, np.float32)
                   for name, value in all_of_it.items() if name.startswith("decoder_joint.")}
         self.enc = [mx.array(self.w[f"joint.enc.{part}"]) for part in ("weight", "bias")]
         self.blank = len(self.w["embed.weight"]) - 1

@@ -12,6 +12,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from . import small
 from .device import HALF
 
 SR, HOP, WINDOW, FFT, BANDS = 16000, 160, 400, 512, 128
@@ -225,7 +226,7 @@ class Reader(Listener):
         self.tokenizer = module.IndicCanaryTokenizer(str(folder / module.SPL_FILE), str(folder / module.MULTI_FILE))
         heard = mx.load(str(folder / "feature_extractor.safetensors"))
         self.bank, self.window = np.array(heard["fb"])[0], np.array(heard["window"])
-        self.put_all({name: value for name, value in mx.load(str(folder / "model.safetensors")).items() if mx.issubdtype(value.dtype, mx.floating)})  # read when it is used
+        self.put_all({name: value for name, value in small.read(folder / "model.safetensors").items() if mx.issubdtype(value.dtype, mx.floating)})  # read when it is used
 
     def tune(self, layers: dict[str, tuple[np.ndarray, np.ndarray]], strength: float) -> None:
         """Adds trained low-rank weights, {layer: (down, up)}. Nothing is changed when one does not fit."""

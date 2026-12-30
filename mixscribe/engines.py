@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import small
 from .audio import SR, quiet_cuts
 from .child import Helper
 from .text import collapse_loops, loop_share
@@ -77,6 +78,8 @@ def reread_tail(ids: list[int], size: int = 30) -> int:
 
 class Nemotron:
     def __init__(self, model_id: str = NEMOTRON):
+        if not small.there(model_id):
+            sys.exit("That needs the 30B model, which is not on this computer. To fetch it (27 GB), run: mixscribe setup --full")
         import mlx.core as mx
         from mlx_audio.stt import load
         mx.set_cache_limit(MAIN_CACHE_BYTES)

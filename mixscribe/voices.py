@@ -21,6 +21,7 @@ CODE_REVISION = "5ec3faf867c2de1f11b64c20265569aec4f0a3a3"  # its Python code ru
 CODE_DIR = Path.home() / ".cache" / "mixscribe-ext" / "mossformer_ss_mlx"
 WEIGHTS = "starkdmi/MossFormer2_SS_2SPK_16K_MLX"
 WEIGHTS_REVISION = "3d404393efb7e60ccefa8822db0a943e5830b55d"
+PUBLISHED = "model_fp32.safetensors"
 SHAPE = {"encoder_embedding_dim": 512, "mossformer_sequence_dim": 512, "num_mossformer_layer": 24, "encoder_kernel_size": 16,
          "num_spks": 2, "skip_mask_multiplication": False}
 SHORTEST = 0.4  # seconds of double talk worth taking apart
@@ -49,9 +50,9 @@ def _splitter():
     memory for the same sound (50 dB below it is what differs): it built all 24 layers in memory before computing any; its
     last step, a transposed convolution, took 3 GB for 6 seconds; its convolutions left most of the graphics card idle; its
     attention worked out the same weights twice; and all was in full precision."""
-    from huggingface_hub import hf_hub_download
+    from . import small
     from .denoise import code_dir
-    weights = hf_hub_download(WEIGHTS, "model_fp32.safetensors", revision=WEIGHTS_REVISION)  # first: offline and not here yet, it stops before any git clone
+    weights = small.file(small.folder(WEIGHTS, WEIGHTS_REVISION, allow_patterns=[PUBLISHED]), PUBLISHED)  # first: offline and not here yet, it stops before any git clone
     sys.path.insert(0, str(code_dir(CODE_REPO, CODE_REVISION, CODE_DIR)))
     import mlx.core as mx
 
@@ -154,7 +155,7 @@ def _splitter():
     Decoder_MLX.__call__, DilatedDenseNet_MLX.__call__ = overlap_add, dense
     mx.set_cache_limit(3 << 29)
     model = MossFormer2_SS_16K_MLX(types.SimpleNamespace(**SHAPE))
-    model.update(tree_unflatten([(name, value.astype(HALF) if (".layers." in name or ".fsmn." in name) and not name.endswith(".g") else value) for name, value in mx.load(weights).items()]))
+    model.update(tree_unflatten([(name, value.astype(HALF) if (".layers." in name or ".fsmn." in name) and not name.endswith(".g") else value) for name, value in small.read(weights).items()]))
 
     def split(samples):
         pair = model(mx.array(samples[None]))

@@ -7,7 +7,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from mixscribe import cli, bodhan, tracks
 class Loaded(Exception): pass
 def big(*a,**k): raise Loaded
-cli.Nemotron=big; cli.second_engines=big; cli.Helper=mock.MagicMock(); cli.bodhan.tracks_reader=lambda codes,names=(): mock.Mock(codes=codes)
+cli.small.there=lambda repo: True; cli.Nemotron=big; cli.second_engines=big; cli.Helper=mock.MagicMock(); cli.bodhan.tracks_reader=lambda codes,names=(): mock.Mock(codes=codes)
 W=[{"text":w,"start":1+i*.5,"end":1.4+i*.5,"support":1} for i,w in enumerate("मैं कल report भेज दूँगा".split())]; ENG=[{**w,"text":x} for w,x in zip(W,"i will send the report".split())]
 said=lambda words: lambda wav,indic,windows=(),helper=None: [dict(w) for w in words]
 def no(*a,**k): raise RuntimeError("could not run")
@@ -22,7 +22,7 @@ def run(name,flags,track=None,native=W,own=None,talk=True):
         except Loaded: r="LOADED THE MAIN ENGINE"
         except SystemExit as e: r=f"ended: {str(e)[:90]}"
     out.append((name,r))
-out=[]; T=lambda wav,reader: {"texts":["मैं कल report भेज दूँगा"]*99,"languages":["hi"]*99,"trained":bodhan.trained_files(reader.codes),"failed":{}}
+out=[]; T=lambda wav,reader,ended=None: {"texts":["मैं कल report भेज दूँगा"]*99,"languages":["hi"]*99,"trained":bodhan.trained_files(reader.codes),"failed":{}}
 run("own tracks",[],T); run("English talk",[],T,ENG); run("Bodhan cannot read tracks",[],None,W,W); run("Bodhan fails, English talk",[],None,ENG,ENG); run("only SraVaani runs",[]); run("only Bodhan runs",[],None,None,W); run("nothing runs",[],None,None); run("no speakers",["--no-speakers"],T,W,W); run("nobody found",[],T,W,W,False)
 run("--languages english",["--languages","english"],T,ENG,ENG); run("--full",["--full"],T,W,W); run("--full, English",["--full","--languages","english"],T,ENG,ENG); run("--quick",["--quick"],T,W,W); run("--languages tamil",["--languages","tamil,english"],T,W,W)
 print(); [print(f"{n:28} {r}") for n,r in out]

@@ -3,13 +3,12 @@ It runs in a process of its own (python -m mixscribe.denoise <in.wav> <out.wav>)
 import subprocess
 import sys
 import tempfile
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-from . import system
+from . import small, system
 from .audio import SR, decode, load
 
 CODE_REPO = "https://github.com/starkdmi/mossformer_se_mlx"
@@ -17,6 +16,7 @@ CODE_REVISION = "20146bfd9397d55ad5ab9847ad158730093d97cf"  # its Python code ru
 CODE_DIR = Path.home() / ".cache" / "mixscribe-ext" / "mossformer_se_mlx"
 WEIGHTS = "starkdmi/MossFormer2_SE_48K_MLX"
 WEIGHTS_REVISION = "ccd0ded00e26f38e9f5b0ba21608aa6a0bcd6434"
+PUBLISHED = "model_fp32.safetensors"
 # The original under the enhanced copy masks the enhancer's artifacts. Noisy tuning file, SraVaani and the third decode
 # on the copy (19 Dec): WER 26.9 / Hindi 16.8 / Telugu 42.3 with 0.3 of the original, Hindi 16.3 / Telugu 44.2 with none,
 # 28.4 / 18.9 / 43.1 with no copy at all. Decodes 1 and 2 stay on the plain audio: decode 2 on the copy lost (29.7).
@@ -36,13 +36,24 @@ def code_dir(repo: str = CODE_REPO, revision: str = CODE_REVISION, folder: Path 
     return folder / "python"
 
 
+def weights_file(repo_id: str, filename: str) -> str:
+    """Stands in for the port's own download: the small copy, or the published file where there is none."""
+    return str(small.file(small.folder(repo_id, WEIGHTS_REVISION, allow_patterns=[filename, "*.json"]), filename))
+
+
 def enhance(src: Path, dst: Path) -> None:
     """Enhanced `src` (16 kHz) plus MIX_BACK of the original, at 16 kHz, on the same timeline."""
+    import mlx.core as mx
+
     from . import device  # noqa: F401  under Linux it brings the fast matrix product
     sys.path.insert(0, str(code_dir()))
     import generate  # the port's own loader and long-audio chunking
-    from huggingface_hub import hf_hub_download
-    generate.hf_hub_download = partial(hf_hub_download, revision=WEIGHTS_REVISION)
+    generate.hf_hub_download = weights_file
+    if not mx.metal.is_available():  # two steps are written for Apple's graphics chip only; these are the same in plain MLX
+        import convmodule
+        from flash_attention_kernels import FlashAttentionImplementations as attention
+        convmodule.depthwise_conv1d = mx.conv1d
+        attention.simple_kernel = attention.standard
     model = generate.load_model("fp32")
     enhanced = np.asarray(generate.enhance_audio(model, str(src), generate.MODEL_CONFIG), dtype=np.float32).reshape(-1)
     with tempfile.TemporaryDirectory() as tmp:

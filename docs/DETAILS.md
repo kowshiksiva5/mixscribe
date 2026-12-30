@@ -42,7 +42,7 @@ Morning of 29 Dec, again old and new on a busy Mac:
 | 32 minutes, a meeting with 10 minutes of talk at once | 161 s | 102 s | 7.8 GB | 8.3 GB | | |
 
 Afternoon of 30 Dec, old and new in turns, the Mac far busier than on both days before (load 20 to 95): Bodhan no longer copies its memory of written words each time a clip ends; SraVaani and the
-sounds start sooner; most of the feelings are judged on the Neural Engine while Bodhan writes.
+sounds start sooner; after `mixscribe setup --neural` most of the feelings are judged on the Neural Engine while Bodhan writes.
 
 | Recording | Before | Now | Memory before | Memory now | Words |
 |---|---|---|---|---|---|
@@ -72,8 +72,9 @@ check 38.5 / 22.5, now 37.4 / 21.8. No unused recordings were left to confirm th
    (MossFormer2 SE 48K) feeds SraVaani and the third decode; the first two decodes stay on the plain audio.
 2. **Speakers**: a speaker model marks who talks when; speech without words around it is how the tool finds
    dropped stretches.
-3. **Language**: Whisper large-v3's detector listens to six stretches of talk. Only a clearly heard language other than
-   the Indian ones and English changes the plan.
+3. **Language**: with the models of `mixscribe setup --full`, Whisper large-v3's detector listens to six stretches of talk, and a clearly heard language
+   other than the Indian ones and English changes the plan. Without them Hindi, Telugu and English are expected; Bodhan Core tells them apart clip by clip and
+   says so when most of the talk is in another Indian language. Talk from Europe it takes for English (made-up voices, 30 Dec 2026).
 4. **Helpers, each in a process of its own that ends before the main model loads** (so memory never holds both):
    - SraVaani 1.5 (ARTPARK-IISc) writes Telugu with word times.
    - Bodhan Indic-Transcribe (Bodhan AI) writes Hindi (Core) and Telugu (Flex); the model that does not write a window reads it
@@ -270,9 +271,12 @@ words, and every step here counts words.
 the install leaves it out. ffmpeg is taken from the system, else from the package `imageio-ffmpeg`.
 
 `mixscribe setup` is the only step that uses the network. SraVaani and Bodhan's two models are gated: their makers want you to accept the terms once, with
-the account your Hugging Face token belongs to. Setup says which are missing, fetches about 15 GB, and with `--full` another 24 GB: the 30B model, which other languages and talk in English
-alone need too, and a Hindi reader for Hindi beside other languages. After that the models
-are read from the local Hugging Face cache. If one cannot run, mixscribe says why and goes on without it.
+the account your Hugging Face token belongs to. Setup says which are missing and fetches the models one by one, about 13 GB in all. Of each it keeps a small copy in `~/.cache/mixscribe/models` (`small.py`):
+matrices in 8 bits a number, unpacked to half precision when the model loads, so the speed is the same and our training still fits on top. Together 3.4 GB; with Whisper the published files were 15.5.
+The price, 33 of our tuning calls (16 Telugu, 17 Hindi; 33,800 words), published weights against small copies, the whole program, words wrong by speaker: Telugu 28.7 and 28.9, Hindi 16.6 and 16.8;
+without mistakes that only change the spelling 16.5 and 16.6, 12.9 and 12.9. 4 bits (2.0 GB) gave 16.9 and 13.5 and was not taken (30 Dec 2026).
+MossFormer2 is small and only goes to half precision; Nemotron Diarization stays as published.
+With `--full` it fetches another 27 GB: the 30B model, which other languages need, Whisper large-v3, a Hindi reader for Hindi beside other languages and the noise filter. If one cannot run, mixscribe says why and goes on without it.
 
 Bodhan runs on MLX here (`bodhan_mlx.py`), held number for number against the released torch code by `eval-scripts/bodhan_mlx_check.py`; only that check and
 the training scripts still need the torch environment `eval-scripts/bodhan_torch.py` makes (`~/.cache/mixscribe-ext/bodhan-venv`, about 1 GB).
@@ -282,9 +286,9 @@ matrix products go to the OpenBLAS inside scipy's package (13.8 s became 0.2 s),
 switches off MLX's compile, which wants a C++ compiler on the machine. If any of this does not fit a system, the text is the same and only slower.
 **On a Mac's Neural Engine** (`neural.py`): MLX fills the graphics chip and leaves this engine idle. Part of the feelings model runs there: Bodhan tells the text of every clip
 the moment it ends, and turns that nothing unread can still change are judged at once, while Bodhan writes on. What is left after the text goes to the graphics chip. ONNX Runtime brings the
-model there; the file it wants is written straight from the published weights, no other package is needed. The engine counts in half precision only and not every step survives that: the
-first layers, which turn sound into frames, and the last two of 24 stay on the graphics chip. `mixscribe setup` prepares it, about 20 seconds and 0.6 GB (macOS keeps as much again in a cache
-of its own), and holds it against the graphics chip on a made-up voice: 1 % apart here, and where it is more than 3 % the engine is not used. After every new macOS it does so again. With and
+model there; the file it wants is written straight from the weights, no other package is needed. The engine counts in half precision only and not every step survives that: the
+first layers, which turn sound into frames, and the last two of 24 stay on the graphics chip. `mixscribe setup --neural` prepares it, about 20 seconds and 0.6 GB (macOS keeps as much again in a cache
+of its own), and holds it against the graphics chip on a made-up voice: 1 % apart here, and where it is more than 3 % the engine is not used. After a new macOS it is left out until you run that again. With and
 without the engine, five recordings gave the same transcript line for line, feelings included; no share moved by more than 0.02. It saves about 2 seconds a recording (two runs each of the
 25-minute file and the Telugu call, in turns: 39 s against 41 and 43 s against 46). `MIXSCRIBE_DEVICE=cpu` leaves it out too.
 
@@ -328,12 +332,12 @@ These files were used for tuning. On talk in other languages than Hindi and Telu
 | [Nemotron 3.5 Transcribe 30B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4) | the main decodes | OpenMDW 1.1 |
 | [Bodhan Indic-Transcribe](https://huggingface.co/bodhan-ai) Core and Flex, by Bodhan AI | write Hindi (Core) and Telugu (Flex) | Indic Open Model License, gated |
 | [SraVaani 1.5](https://huggingface.co/ARTPARK-IISc/SraVaani-1.5) | word times, language changes, a vote | MIT |
-| [Whisper large-v3](https://huggingface.co/mlx-community/whisper-large-v3-mlx) | which language; a vote where Bodhan does not write | MIT |
-| [Whisper Hindi2Hinglish Apex](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex) | stands in for Hindi when Bodhan cannot run | Apache 2.0 |
+| [Whisper large-v3](https://huggingface.co/mlx-community/whisper-large-v3-mlx) | only with `--full`: which language; a vote where Bodhan does not write | MIT |
+| [Whisper Hindi2Hinglish Apex](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex) | only with `--full`: stands in for Hindi when Bodhan cannot run | Apache 2.0 |
 | [Nemotron 3 Diarization](https://huggingface.co/mlx-community/Nemotron-3-Diarization) | who talks when | see its card |
 | [BEATs, PretrainedSED](https://github.com/fschmid56/PretrainedSED) | sounds that are not words | MIT |
 | [WavLM emotion, 3loi](https://huggingface.co/3loi/SER-Odyssey-Baseline-WavLM-Categorical) | how a speaker sounds | MIT |
-| [MossFormer2 SE 48K](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX) | noise filter | Apache 2.0 |
+| [MossFormer2 SE 48K](https://huggingface.co/starkdmi/MossFormer2_SE_48K_MLX) | only with `--full` and for other languages: noise filter | Apache 2.0 |
 | [MossFormer2 SS 16K](https://huggingface.co/starkdmi/MossFormer2_SS_2SPK_16K_MLX) | takes two voices apart | Apache 2.0 |
 
 Check each card before any use beyond running it on your own machine.
@@ -355,7 +359,7 @@ No audio is in this repository.
   `engines.py`, `bodhan.py` and `bodhan_mlx.py` (Bodhan), `child.py` (child engines end with the run), `audio.py`, `denoise.py` (MossFormer2 copy for noisy rooms), `voices.py` (two people at once), `speakers.py`, `sounds.py`
   (sounds that are not words), `feelings.py` (how a speaker sounds), `text.py`,
   `dictionary.py` (your words and corrections),
-  `page.py` and `page.html` (the page), `ready.py` (`mixscribe setup`), `system.py` (what differs between macOS, Linux and Windows), `device.py`, `processor.py` and `neural.py` (what it computes on), `finder.py` (the right-click entry on a Mac), `selfcheck.py`.
+  `page.py` and `page.html` (the page), `small.py` (the small copies of the models), `ready.py` (`mixscribe setup`), `system.py` (what differs between macOS, Linux and Windows), `device.py`, `processor.py` and `neural.py` (what it computes on), `finder.py` (the right-click entry on a Mac), `selfcheck.py`.
 - `eval-data/`: the test clips and their reference texts. `eval-scripts/`: the scorers and experiments
   (`truth.py`, `rebuild.py` to recombine cached decodes, `build_long.py` to rebuild the test files).
 - `eval-data/screen/LOG.md`: the experiment log, with everything that was tried and dropped.

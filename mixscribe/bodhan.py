@@ -32,6 +32,7 @@ BODHAN_WINDOW = 30.0  # it trains on clips of up to 30 s; its own long-form help
 SURE = 0.98  # Core's certainty of a language from which it overrules SraVaani; 0.95 to 0.995 gave about the same on the tuning recordings
 BATCH = 8  # windows decoded side by side
 REPEATS = 3  # people's own tracks: what was written so often in a row cannot come once more (bodhan_mlx.barred); 3, 4 and 6 gave 22.5, 22.5 and 22.8 % words wrong on the 14 Hindi tuning calls, no rule 25.2
+OTHERS = ("as", "bn", "gu", "kn", "ml", "mr", "or", "pa", "ta")  # languages it knows for sure and that nobody here writes; from Europe it takes everything for English
 GLIMPSE = 8.0  # seconds from the middle of a clip that tell its language
 BEAMS, BEAM_BATCH = 5, 32  # people's own tracks: possible texts followed side by side, and clips at a time then. 5 against 1 on 14 tuning calls each, words wrong by speaker: Telugu 38.1 -> 37.4, Hindi 22.5 -> 21.8, for a third more time. 8 clips at a time against 2, same calls: 37.36 -> 37.43 and 21.82 -> 21.88; 16 at a time: 37.34 and 21.84, twice as fast as 2 (28 Dec 2026)
 # Our own training on top of Bodhan (docs/DETAILS.md): te.pt for Flex's Telugu, hi.pt for Core's Hindi.
@@ -70,11 +71,10 @@ def spread(text: str, a: int, b: int) -> list[dict]:
 
 def load(flex: bool):
     """Core or Flex, on the GPU."""
-    from huggingface_hub import snapshot_download
-
     from .bodhan_mlx import Reader
-    code = Path(snapshot_download(BODHAN, revision=BODHAN_REVISION, ignore_patterns=["nemo/*"]))  # nemo: a second copy of the weights, 4.9 GB
-    return Reader(Path(snapshot_download(FLEX, revision=FLEX_REVISION, allow_patterns=FLEX_FILES)) if flex else code, code)
+    from .small import folder
+    code = folder(BODHAN, BODHAN_REVISION, ignore_patterns=["nemo/*"])  # nemo: a second copy of the weights, 4.9 GB
+    return Reader(folder(FLEX, FLEX_REVISION, allow_patterns=FLEX_FILES) if flex else code, code)
 
 
 def trained_files(codes: list[str]) -> dict[str, str]:
@@ -181,15 +181,22 @@ def transcribe(audio, codes: list[str], runs: list[tuple[float, str]] = (), wind
     return {"words": reading(True), "second": reading(False), "apart": [said[n] for *_, n in clips], "spelling": spelling, "trained": trained, "failed": failed}
 
 
-def spoken_in(core, clips: list, told: list[str | None], codes: list[str]) -> list[str]:
-    """The language of each clip: what SraVaani heard (`told`), unless Core, from a look at its middle, is SURE of the other one. On
-    184 clips of 28 calls (29 Dec 2026) that was right in every one, as with Core on the whole clip, for a third of the time."""
+def spoken_in(core, clips: list, told: list[str | None], codes: list[str]) -> tuple[list[str], str | None]:
+    """The language of each clip, and the one of OTHERS that most of the talk is in, if so. A clip's language is what SraVaani heard (`told`),
+    unless Core, from a look at its middle, is SURE of the other one. On 184 clips of 28 calls (29 Dec 2026) that was right in every one, as with Core on the whole clip, for a third of the time."""
     size = int(GLIMPSE * SR)
     seen = [clip[max(0, (len(clip) - size) // 2):][:size] for clip in clips]
     found = {n: core_says for group in batches([(0, len(clip), n) for n, clip in enumerate(seen)])
-             for (*_, n), core_says in zip(group, core.heard([seen[n] for *_, n in group], codes))}
+             for (*_, n), core_says in zip(group, core.heard([seen[n] for *_, n in group], [*codes, *OTHERS]))}
     usual = next((code for code, _ in collections.Counter(filter(None, told)).most_common(1)), None)  # where SraVaani heard nothing it can write
-    return [language if certainty >= SURE else told[n] or usual or language for n, (language, certainty) in sorted(found.items())]
+    spoken, talk = [], collections.Counter()
+    for n, clip in enumerate(clips):
+        language, certainty = found[n]
+        talk[language if certainty >= SURE else None] += len(clip)
+        written = language if language in codes else None
+        spoken.append(written if written and certainty >= SURE else told[n] or usual or written or core.heard([seen[n]], codes)[0][0])
+    top = max(talk, key=talk.get, default=None)
+    return spoken, top if top in OTHERS and 2 * talk[top] > talk.total() else None
 
 
 def read_tracks(asked, codes: list[str], names: list[str] = (), ended: Callable[[int, str], None] | None = None) -> dict:
@@ -197,7 +204,7 @@ def read_tracks(asked, codes: list[str], names: list[str] = (), ended: Callable[
     `asked` gives the clips, and the language SraVaani heard in each, once the first model is there; `ended` is told each clip's text at once."""
     asr = load(codes[0] in FLEX_DECODES if len(codes) == 1 else False)
     clips, told = asked()
-    spoken = [codes[0]] * len(clips) if len(codes) == 1 else spoken_in(asr, clips, told, codes)
+    spoken, other = ([codes[0]] * len(clips), None) if len(codes) == 1 else spoken_in(asr, clips, told, codes)
     said, trained, failed = {}, trained_files(codes), {}
     for flex in (False, True):
         mine = [(0, len(clip), n) for n, clip in enumerate(clips) if (spoken[n] in FLEX_DECODES) == flex]
@@ -213,7 +220,7 @@ def read_tracks(asked, codes: list[str], names: list[str] = (), ended: Callable[
                 numbers = [n for *_, n in group]
                 told_of = ended and (lambda clip, text, numbers=numbers: ended(numbers[clip], text))
                 said |= dict(zip(numbers, asr.written([clips[n] for n in numbers], language, REPEATS, BEAMS, asr.names(names), told_of)))
-    return {"texts": [said[n] for n in range(len(clips))], "languages": spoken, "trained": trained, "failed": failed}
+    return {"texts": [said[n] for n in range(len(clips))], "languages": spoken, "other": other, "trained": trained, "failed": failed}
 
 
 if __name__ == "__main__":  # python -m mixscribe.bodhan <wav> <["te", "hi"]> <[[second, language], ...]> <voices.wav or "">

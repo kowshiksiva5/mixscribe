@@ -10,12 +10,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from hashlib import sha256
 from pathlib import Path
 from unittest import mock
 
+import mlx.core as mx
 import numpy as np
 
-from . import bodhan, bodhan_mlx, child, cli, dictionary, feelings, finder, neural, page, pipeline, sounds, speakers, system, tracks, voices
+from . import audio, bodhan, bodhan_mlx, child, cli, denoise, dictionary, feelings, finder, neural, page, pipeline, small, sounds, speakers, system, tracks, voices
 from .cli import (USUAL, claim, fitting, focus_plans, marked, other_readings, recognised, render_markdown, render_srt, sample_windows, seconds,
                   talk_windows, unexpected, with_sounds)
 from .engines import looping_tail, prompt_for, reread_tail
@@ -645,7 +647,6 @@ def run() -> int:
     assert "None" not in render_srt([{"text": "hello", "start": 1.0, "end": 1.4, "speaker": None}], {})
     # A recording 40 dB too quiet comes out of the audio step at the standard level, in every variant (needs ffmpeg).
     import soundfile as sf
-    from . import audio
     # Every person's own track: each clip holds one person, no clip two languages, none is longer than Bodhan can read, and the
     # split voice stands where two talk at once.
     room = np.zeros(60 * audio.SR, np.float32) + 0.1
@@ -777,5 +778,37 @@ def run() -> int:
         script = flow["actions"][0]["action"]["ActionParameters"]["COMMAND_STRING"]
         assert plistlib.loads((made / "Info.plist").read_bytes())["NSServices"][0]["NSMenuItem"]["default"] == "Transcribe"
         assert '--open -- "$@"' in script and (not system.MAC or subprocess.run(["/bin/zsh", "-n", "-c", script]).returncode == 0)
+    # A small copy gives back what was packed, to within a step of its scale, in the shape it had; what is not worth packing stays as it is.
+    with tempfile.TemporaryDirectory() as folder, mock.patch.object(small, "HOME", Path(folder) / "models"):
+        published = {"wide": np.random.default_rng(0).normal(size=(256, 1024)).astype(np.float32), "conv": np.random.default_rng(1).normal(size=(64, 64, 32)).astype(np.float32), "bias": np.linspace(0, 1, 8, dtype=np.float32) / 3,
+                     "odd": np.random.default_rng(2).normal(size=(1000, 100)).astype(np.float32), "batch_norm.mean": np.full(4, 1e5, np.float32), "steps": np.arange(3)}
+        mx.save_safetensors(str(Path(folder) / small.WEIGHTS), {name: mx.array(value) for name, value in published.items()})
+        (Path(folder) / "config.json").write_text("{}")
+        here = small.make("maker/model", Path(folder) / small.WEIGHTS)
+        again = small.read(small.file(small.folder("maker/model"), "any.pt"))
+        assert (here / "config.json").exists() and not list(small.HOME.glob("*.part")) and (here / small.WEIGHTS).stat().st_size < 0.4 * (Path(folder) / small.WEIGHTS).stat().st_size
+        kept = {name: value for name, value in published.items() if name != "steps"}  # whole numbers are counters of the training
+        assert set(again) == set(kept) and all(again[name].shape == value.shape and np.abs(np.array(again[name], np.float32) - value).max() < 0.05 for name, value in kept.items())
+        for name in ("bias", "odd"):  # too small, or of a width that does not divide: half precision
+            assert np.array_equal(np.array(again[name]), kept[name].astype(np.float16)), name
+        assert np.array_equal(np.array(again["batch_norm.mean"]), kept["batch_norm.mean"]) and set(small.read(Path(folder) / small.WEIGHTS)) == set(published)
+        earlier = Path(folder) / "earlier.pt"  # an earlier version's download of the sound model is used, not fetched again
+        earlier.write_bytes(b"weights")
+        with mock.patch.object(sounds, "EARLIER", earlier), mock.patch.object(sounds, "WEIGHTS_SHA256", sha256(b"weights").hexdigest()), mock.patch.object(sounds.urllib.request, "urlretrieve", side_effect=AssertionError), mock.patch.object(small, "make") as made:
+            sounds.fetch()
+        made.assert_called_once_with(sounds.MODEL, earlier)
+        small.make("maker/half", Path(folder) / small.WEIGHTS, 16)
+        assert all(np.array_equal(np.array(value, np.float32), kept[name] if "batch_norm" in name else kept[name].astype(np.float16)) for name, value in small.read(small.copy_of("maker/half") / small.WEIGHTS).items())
+        small.make(denoise.WEIGHTS, Path(folder) / small.WEIGHTS, 16)
+        code = "def hf_hub_download(repo_id, filename): return 0\nhf_hub_download = given\npath = hf_hub_download(repo_id=repo, filename='model_fp32.safetensors')"  # as the port calls it
+        exec(code, asked := {"given": denoise.weights_file, "repo": denoise.WEIGHTS})
+        assert asked["path"] == str(small.copy_of(denoise.WEIGHTS) / small.WEIGHTS)
+    # The language of a clip: Core's word where it is sure, SraVaani's elsewhere; and a language nobody here writes is named when most of the talk is in it.
+    shares = {1: {"te": 0.99}, 2: {"hi": 0.5}, 3: {"ta": 0.99}, 4: {"mr": 0.6, "te": 0.3}, 5: {"kn": 0.6, "te": 0.4}}
+    core = mock.Mock(heard=lambda clips, codes: [max(((code, shares[int(clip[0])].get(code, 0.0)) for code in codes), key=lambda said: said[1]) for clip in clips])
+    talk = lambda *kinds: [np.full(audio.SR * (n + 1), kind) for n, kind in enumerate(kinds)]
+    assert bodhan.spoken_in(core, talk(1, 2, 3), ["hi", "hi", None], ["hi", "te"]) == (["te", "hi", "hi"], None)
+    assert bodhan.spoken_in(core, talk(4, 2, 3, 3), [None] * 4, ["hi", "te"]) == (["te", "hi", "hi", "hi"], "ta")
+    assert bodhan.spoken_in(core, talk(5), [None], ["hi", "te"])[0] == ["te"]  # between two languages it writes the likelier of its own
     print("selfcheck ok")
     return 0

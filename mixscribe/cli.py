@@ -37,10 +37,10 @@ import numpy as np
 os.environ["PYTHONSAFEPATH"] = "1"  # the engines start with python -m: never from a folder called mixscribe where the user happens to be
 os.environ.setdefault("HF_HUB_OFFLINE", "1")  # before any model library is loaded: read models from disk, ask the network nothing
 
-from . import audio, bodhan, denoise, dictionary, feelings, finder, neural, page, pipeline, sounds, speakers, system, tracks, voices  # noqa: E402
+from . import audio, bodhan, denoise, dictionary, feelings, finder, neural, page, pipeline, small, sounds, speakers, system, tracks, voices  # noqa: E402
 from .child import Helper  # noqa: E402
 from .device import GPU  # noqa: E402
-from .engines import HINGLISH, SRAVAANI_WRITES, TRANSLATE, WHISPER, Nemotron, language_shares, prompt_for, second_opinion  # noqa: E402
+from .engines import HINGLISH, NEMOTRON, SRAVAANI_WRITES, TRANSLATE, WHISPER, Nemotron, language_shares, prompt_for, second_opinion  # noqa: E402
 from .sravaani import native_opinion  # noqa: E402
 from .text import script_of, script_runs  # noqa: E402
 
@@ -290,12 +290,14 @@ def transcribe(args) -> Path:
         names = {int(k): v for k, v in (pair.split("=") for pair in args.names.split(","))} if args.names else {int(k): v for k, v in (was["names"] if "names" in was else page.names_in(out / "transcript.html")).items()}
     except ValueError:
         sys.exit('--names takes pairs like "0=Asha,1=Me"')
+    if not work.exists() and (args.full or args.english or not {"auto", *USUAL} >= set(languages)) and not small.there(NEMOTRON):
+        sys.exit("That needs the 30B model, which is not on this computer. To fetch it (27 GB), run: mixscribe setup --full")
     t0 = time.time()
 
     run = claim(work, src, languages, terms, names)
     # Engines are started before their turn, each loads its model while the one before is at work. One that is not needed after all ends with its Helper
     language_file = work / "language.json"
-    listener = Helper("engines", "languages") if languages == ["auto"] and not language_file.exists() else None
+    listener = Helper("engines", "languages") if languages == ["auto"] and not language_file.exists() and small.there(WHISPER) else None
     unread = not any((work / name).exists() for name in ("sravaani.json", "tracks_sravaani.json"))
     sravaani = [Helper("sravaani")] if unread and (languages == ["auto"] or set(languages) & set(WRITTEN_IN)) else []
     wavs = audio.prepare(src, work, ["raw"])
@@ -374,6 +376,12 @@ def transcribe(args) -> Path:
         rows = tracks_file()
         return rows, (sravaani.pop() if sravaani else Helper("sravaani")).tell([str(tracks_wav), written_in(USUAL if languages == ["auto"] else languages), [(row["at"], row["to"]) for row in rows]])
 
+    def warn_of(code: str) -> None:
+        other = next((name for name in LANGUAGE_CODES if LANGUAGE_CODES[name] == code), code)
+        print(f"this sounds like {other}, which is not found by itself: the transcript may be wrong. "
+              f"--languages takes any of: {', '.join(LANGUAGE_CODES)}; all but {', '.join(USUAL)} need mixscribe setup --full", flush=True)
+        left_out.append(f"what is said in {other}: it was heard but not asked for, and the text may be wrong there (run again with --languages {other})")
+
     def written_in(languages: list[str]) -> dict[str, str]:
         return {lang: WRITTEN_IN[lang] for lang in read_as(languages) if lang in WRITTEN_IN}
 
@@ -397,14 +405,13 @@ def transcribe(args) -> Path:
     light = not args.full and not decoded and not (again and was.get("quick")) and (languages == ["auto"] or all_by_bodhan(languages))
     early = beside.submit(tracks_heard) if light and diar and sravaani else None
     if languages == ["auto"]:
-        if not language_file.exists():
+        if listener:
             language_file.write_text(json.dumps(language_shares(wavs["raw"], talk_windows(activity, stride, duration), listener)))
-        languages = recognised(json.loads(language_file.read_text()))
+        shares = json.loads(language_file.read_text()) if language_file.exists() else {}  # without Whisper: the usual three
+        languages = recognised(shares)
         print(f"languages: {', '.join(languages)}", flush=True)
-        if other := unexpected(json.loads(language_file.read_text())):
-            print(f"this sounds like {other}, which is not found by itself: the transcript may be wrong. "
-                  f"--languages takes any of: {', '.join(LANGUAGE_CODES)}", flush=True)
-            left_out.append(f"what is said in {other}: it was heard but not asked for, and the text may be wrong there (run again with --languages {other})")
+        if other := unexpected(shares):
+            warn_of(other)
 
     prompt, cuts = prompt_for(languages, terms), pipeline.block_cuts(duration, activity, stride)
     state = {"engine": None, "primers": [], "native": any(lang in WRITTEN_IN for lang in languages)}
@@ -632,6 +639,8 @@ def transcribe(args) -> Path:
         if said["failed"]:
             print(f"people's own tracks left out: {said['failed']}", flush=True)
             return None
+        if said.get("other"):
+            warn_of(said["other"])
         words = tracks.woven(said["rows"], said["texts"], heard)
         for w in words:  # who else talks then
             now = diar["probs"][int(w["start"] / stride):max(int(w["start"] / stride) + 1, int(w["end"] / stride))]
@@ -903,7 +912,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="mixscribe", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup", help="once, after the install: says what is missing and fetches the models")
-    s.add_argument("--full", action="store_true", help="the 30B model as well (24 GB more; needs a Mac with 64 GB of memory)")
+    s.add_argument("--full", action="store_true", help="the 30B model as well (27 GB more; needs a Mac with 64 GB of memory)")
+    s.add_argument("--neural", action="store_true", help="on a Mac, the feelings model for the Neural Engine too: 1.1 GB for two seconds a recording")
     t = sub.add_parser("transcribe", help="transcribe recordings (the default: `mixscribe call.m4a`)")
     t.add_argument("file", nargs="+", help="recordings, or folders of them")
     t.add_argument("--open", action="store_true", help="open each finished page and show a notification")
@@ -942,7 +952,7 @@ def main() -> None:
         print(f'right-click a recording in Finder, then Quick Actions, then "{finder.NAME}" ({finder.install()})')
         return
     if args.cmd == "setup":
-        sys.exit(subprocess.call([sys.executable, "-m", "mixscribe.ready", *(["--full"] if args.full else [])], env={**os.environ, "HF_HUB_OFFLINE": "0"}))
+        sys.exit(subprocess.call([sys.executable, "-m", "mixscribe.ready", *(f"--{name}" for name in ("full", "neural") if getattr(args, name))], env={**os.environ, "HF_HUB_OFFLINE": "0"}))
     if args.cmd == "words":
         return words_of_mine(args.entry)
     if args.cmd == "fix":
