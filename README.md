@@ -50,20 +50,20 @@ Every step in full: [docs/DETAILS.md](docs/DETAILS.md).
 
 ## How good it is
 
-Words wrong or under the wrong speaker, on 28 real conversations with several people ([Indic DiarBench](https://huggingface.co/datasets/sarvamai/indic-diarbench),
-online meetings, meetings in a room, YouTube); lower is better:
+Of 100 words said, how many are missed, added or heard as another word. Counted speaker by speaker on 17 real conversations with several people, 7 Hindi and
+10 Telugu ([Indic DiarBench](https://huggingface.co/datasets/sarvamai/indic-diarbench), online meetings, meetings in a room, YouTube); lower is better:
 
 | | Hindi talk | Telugu talk |
 |---|---|---|
-| **A fresh install** | 26.5% | 40.9% |
-| With two small files we trained ourselves ([not published](docs/DETAILS.md#our-own-training)) | 22.0% | 37.2% |
-| `--full`, the 30B model and the vote, also with our files | 28.3% | 46.1% |
+| **A fresh install** | about 11 | about 22 |
+| With two small files we trained ourselves ([not published](docs/DETAILS.md#our-own-training)) | 9.0 | 16.7 |
 
-These 28 calls helped to choose settings, so take the numbers as a comparison, not as a promise. They were measured with the models as published; the
-small copies that setup makes cost about 0.2 more wrong words in 100. This talk is hard: many of the wrong words lie where people talk
-at the same time. An English word is right in either script. On clear read sentences that mix the languages about 13% of the words are wrong with our files.
+The right word in other letters or another spelling is no mistake here, nor is a space, a number in digits or an "um". So do not hold these numbers against another
+tool's word error rate: [the strict count](docs/DETAILS.md#the-strict-count) is higher. These calls helped to choose settings and the Hindi ones are on the easier side, so take the
+numbers as a comparison, not as a promise; no call was in the training of the copy that read it. This talk is hard: many of the wrong words lie where people talk at the same time. On clear
+read sentences that mix the languages it is about 6 of 100 with our files.
 
-In a blind test of 30 Dec 2026 on 17 of these calls (with our files, against Bodhan's models alone; two judges, names hidden) mixscribe lost far fewer
+In a blind test of 30 Dec 2026 on the same 17 calls (with our files, against Bodhan's models alone; two judges, names hidden) mixscribe lost far fewer
 passages, and wrote more words that the reference does not have. Most of those were quiet talk that the reference leaves out. For bare text of one
 speaker, Bodhan Core alone does as well.
 

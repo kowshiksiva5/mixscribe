@@ -203,6 +203,25 @@ can stand twice; the second reading is marked as a guess.
 not merge, and `focus` decodes from an earlier run do not vote in a later one, so the transcript can print a
 minority reading. Before quoting a word the decodes split on, run `focus` on that passage.
 
+### The strict count
+
+The README counts what a reader would call a wrong word. Not counted there: the same sound in other letters or another spelling, a space, digits against number words,
+fillers, a word said twice in a row, and 520 close pairs that an AI, not told which program wrote them, read one by one and found to mean the same; no native speaker has checked
+that list. Hindi 9.0 = 2.5 missed + 3.1 added + 3.4 other words, Telugu 16.7 = 7.0 + 3.5 + 6.1. The 17 calls are those under 3 minutes and three longer ones
+in each language, drawn at random; the strict count on them is 15.5 and 35.8. "A fresh install" is there the released models on the same clips, told the language, one reading each
+(11.0 and 21.5; strict 20.9 and 41.4); the program itself follows five readings and finds the language alone. On the read sentences: 6.1, strict 13.1.
+
+Strictly, words wrong or under the wrong speaker, on all 28 tuning calls (14 Hindi, 14 Telugu), where only an English word may be in either script. The Hindi calls left out of the
+17 are the harder ones, so the README's Hindi number would be higher on all 28:
+
+| | Hindi talk | Telugu talk |
+|---|---|---|
+| A fresh install | 26.5% | 40.9% |
+| With our two files | 22.0% | 37.2% |
+| `--full`, the 30B model and the vote, also with our files | 28.3% | 46.1% |
+
+All of this was measured with the models as published. The small copies that setup makes cost 0.0 (Hindi) and 0.2 (Telugu) more by the README's count, 0.2 more by the strict one.
+
 ## Names and jargon
 
 `dictionary.py` keeps your own words in `~/.config/mixscribe/names.txt`, one a line: `Kubernetes` is expected in every recording, `kuber netis = Kubernetes` also says how it
@@ -275,6 +294,7 @@ the account your Hugging Face token belongs to. Setup says which are missing and
 matrices in 8 bits a number, unpacked to half precision when the model loads, so the speed is the same and our training still fits on top. Together 3.4 GB; with Whisper the published files were 15.5.
 The price, 33 of our tuning calls (16 Telugu, 17 Hindi; 33,800 words), published weights against small copies, the whole program, words wrong by speaker: Telugu 28.7 and 28.9, Hindi 16.6 and 16.8;
 without mistakes that only change the spelling 16.5 and 16.6, 12.9 and 12.9. 4 bits (2.0 GB) gave 16.9 and 13.5 and was not taken (30 Dec 2026).
+Our trained files had calls of this half in their training, so only the difference between the copies counts here, not the numbers themselves.
 MossFormer2 is small and only goes to half precision; Nemotron Diarization stays as published.
 With `--full` it fetches another 27 GB: the 30B model, which other languages need, Whisper large-v3, a Hindi reader for Hindi beside other languages and the noise filter. If one cannot run, mixscribe says why and goes on without it.
 
